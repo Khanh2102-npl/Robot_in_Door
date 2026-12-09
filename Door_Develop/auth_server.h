@@ -4,15 +4,20 @@
  * Trả lời câu hỏi: "Robot này có được phép không?"
  *   - Danh sách Robot được cấp quyền (ACL) cùng khóa HMAC và quyền OPEN/CLOSE
  *   - Chế độ truy cập PUBLIC / PRIVATE
- *   - Challenge-response HMAC-SHA256 và trạng thái "đã xác thực" của kết nối hiện tại
+ *   - Challenge-response HMAC-SHA256 và trạng thái "đã xác thực" CỦA TỪNG KẾT NỐI
  *
- * Module này KHÔNG dùng NimBLE và KHÔNG gửi notify. Nó chỉ trả mã kết quả;
- * gatt_server mới là nơi gửi kết quả cho Robot. Nhờ vậy có thể test độc lập.
+ * Hỗ trợ nhiều kết nối đồng thời: mỗi conn_handle có một phiên riêng (challenge
+ * riêng, robot_id đã xác thực riêng, thời điểm kết nối riêng). Mỗi robot_id chỉ
+ * được xác thực trên MỘT kết nối: xác thực thành công trên kết nối mới sẽ thu hồi
+ * kết nối cũ.
  *
- * Luồng gọi: auth_init() -> (auth_set_mode / auth_add_robot) -> chạy.
- * Các hàm provisioning (set_mode, add_robot, clear_robots) hiện được gọi từ
- * app_main trước khi BLE chạy. Nếu sau này gọi chúng lúc đang chạy từ task
- * khác NimBLE host task, cần thêm mutex trong module này.
+ * Module này KHÔNG dùng NimBLE và KHÔNG gửi notify, cũng không tự ngắt kết nối.
+ * Nó chỉ báo cho gatt_server biết kết nối nào cần ngắt (replaced_conn, expired).
+ * Bảng phiên được bảo vệ bằng critical section ngắn vì được đọc từ NimBLE host
+ * task, task cửa (khi gửi RESULT) và esp_timer (kiểm tra hết hạn xác thực).
+ *
+ * Các hàm provisioning (set_mode, add_robot, clear_robots) vẫn chỉ nên gọi từ
+ * app_main trước khi BLE chạy.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -22,6 +27,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "door_config.h"
 #include "protocol.h"
 
 #ifdef __cplusplus
@@ -31,55 +37,59 @@ extern "C" {
 #define DOOR_KEY_LEN        32U
 #define DOOR_MAX_ROBOTS      8U
 
-/* -------------------------------------------------------------------------- */
-/* Khởi tạo và vòng đời kết nối                                               */
-/* -------------------------------------------------------------------------- */
+/* Giá trị "không có kết nối" (= BLE_HS_CONN_HANDLE_NONE). */
+#define AUTH_CONN_NONE      0xFFFFU
 
-/* Phải gọi đầu tiên. Xóa toàn bộ ACL, đặt chế độ PRIVATE, ghi nhớ door_id
- * dùng khi tính HMAC. */
 void auth_init(uint16_t door_id);
 
-/* Xóa phiên xác thực và challenge đang chờ. */
-void auth_on_connect(void);
-void auth_on_disconnect(void);
+/* Tạo / xóa phiên của một kết nối. auth_on_connect trả 0 nếu OK, -1 nếu bảng
+ * phiên đã đầy (caller nên ngắt kết nối đó). Thời điểm kết nối được ghi lại để
+ * tính hết hạn xác thực. */
+int  auth_on_connect(uint16_t conn_handle);
+void auth_on_disconnect(uint16_t conn_handle);
 
-/* -------------------------------------------------------------------------- */
-/* Challenge - response                                                       */
-/* -------------------------------------------------------------------------- */
+/* Tạo challenge mới cho kết nối này (thay challenge cũ của CHÍNH kết nối này,
+ * không ảnh hưởng kết nối khác). Trả 0 nếu OK, -1 nếu kết nối không có phiên. */
+int  auth_generate_challenge(uint16_t conn_handle, uint32_t *session_id,
+                             uint8_t nonce[DOOR_NONCE_LEN]);
 
-/* Tạo challenge mới (session_id khác 0 + nonce ngẫu nhiên) và ghi nhớ để
- * đối chiếu. Mỗi lần gọi sẽ thay challenge cũ. */
-void auth_generate_challenge(uint32_t *session_id, uint8_t nonce[DOOR_NONCE_LEN]);
-
-/* Kiểm tra phản hồi của Robot với challenge đang chờ. Kết quả:
- *   DOOR_ERR_NONE       xác thực thành công (phiên được ghi nhận, challenge bị hủy)
- *   DOOR_ERR_INVALID    chưa có challenge nào đang chờ (Robot chưa đọc Challenge)
+/* Kiểm tra phản hồi của Robot với challenge của kết nối này. Kết quả:
+ *   DOOR_ERR_NONE       thành công (phiên được ghi nhận, challenge bị hủy)
+ *   DOOR_ERR_INVALID    kết nối chưa có challenge đang chờ
  *   DOOR_ERR_AUTH       sai session_id, robot_id = 0 hoặc HMAC không khớp
  *   DOOR_ERR_PERMISSION chế độ PRIVATE và Robot không có trong ACL
- *   DOOR_ERR_INTERNAL   module chưa auth_init hoặc tham số NULL
- * Ở chế độ PUBLIC không kiểm tra ACL và HMAC, chỉ cần đúng session_id.
- * Mọi kết quả khác NONE đều đặt trạng thái về "chưa xác thực". */
-door_error_t auth_verify_response(uint16_t robot_id, uint32_t session_id,
-                                  const uint8_t hmac[DOOR_HMAC_LEN]);
+ *   DOOR_ERR_INTERNAL   chưa auth_init, tham số NULL hoặc kết nối không có phiên
+ * Nếu robot_id này đang xác thực trên một kết nối KHÁC, kết nối đó bị thu hồi
+ * xác thực và *replaced_conn nhận conn_handle của nó (caller nên ngắt kết nối
+ * đó); ngược lại *replaced_conn = AUTH_CONN_NONE. replaced_conn có thể là NULL. */
+door_error_t auth_verify_response(uint16_t conn_handle, uint16_t robot_id,
+                                  uint32_t session_id,
+                                  const uint8_t hmac[DOOR_HMAC_LEN],
+                                  uint16_t *replaced_conn);
 
-/* -------------------------------------------------------------------------- */
-/* Truy vấn cho door_control / gatt_server                                    */
-/* -------------------------------------------------------------------------- */
+/* true nếu kết nối này đã xác thực đúng robot_id này. */
+bool     auth_is_authenticated(uint16_t conn_handle, uint16_t robot_id);
 
-/* true nếu kết nối hiện tại đã xác thực đúng robot_id này. */
-bool auth_is_authenticated(uint16_t robot_id);
+/* robot_id đã xác thực trên kết nối này; 0 nếu chưa xác thực. */
+uint16_t auth_get_robot_id(uint16_t conn_handle);
 
-/* true nếu robot_id được phép thực hiện action. PUBLIC: luôn true.
- * PRIVATE: phải có trong ACL và có đúng bit quyền. */
+/* Kết nối đang xác thực robot_id này; AUTH_CONN_NONE nếu không có. */
+uint16_t auth_find_conn(uint16_t robot_id);
+
+/* Liệt kê các kết nối đã xác thực, trả về số lượng. */
+uint8_t  auth_list_authenticated(uint16_t conns[DOOR_MAX_CONNECTIONS]);
+
+/* Liệt kê các kết nối CHƯA xác thực mà đã quá timeout_ms kể từ lúc kết nối.
+ * Mỗi kết nối chỉ được báo MỘT lần (để không ngắt lặp lại trong lúc chờ sự kiện
+ * disconnect). Trả về số lượng; caller chịu trách nhiệm ngắt các kết nối này. */
+uint8_t  auth_list_expired(uint32_t timeout_ms, uint16_t conns[DOOR_MAX_CONNECTIONS]);
+
+/* true nếu robot_id được phép thực hiện action. PUBLIC: luôn true. */
 bool auth_has_permission(uint16_t robot_id, door_action_t action);
 
-/* -------------------------------------------------------------------------- */
-/* Cấu hình / provisioning                                                    */
-/* -------------------------------------------------------------------------- */
 door_access_mode_t auth_get_mode(void);
-void auth_set_mode(door_access_mode_t mode);   /* đồng thời hủy phiên đã xác thực */
+void auth_set_mode(door_access_mode_t mode);   /* đồng thời hủy mọi phiên đã xác thực */
 
-/* Thêm hoặc cập nhật Robot. Trả 0 nếu thành công, -1 nếu tham số sai hoặc ACL đầy. */
 int  auth_add_robot(uint16_t robot_id, const uint8_t key[DOOR_KEY_LEN],
                     uint8_t permission_mask);
 void auth_clear_robots(void);

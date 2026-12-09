@@ -2,17 +2,18 @@
  * Door Node command control
  *
  * Trả lời câu hỏi: "Lệnh này được xử lý thế nào, và task cửa biết khi nào phải làm việc?"
- *   - Kiểm tra lệnh: door_id, action, xác thực, lệnh trùng, quyền
+ *   - Kiểm tra lệnh: door_id, action, xác thực (theo kết nối), lệnh trùng, quyền
  *   - So sánh lệnh với trạng thái cửa hiện tại (door_state_admit): bắt đầu, tiếp
- *     tục, chờ chung, đã ở đích hay đảo chiều (xem bảng trong door_state.h)
- *   - Cache lệnh gần nhất để Robot gửi lại cùng Command ID không bị xử lý lặp
+ *     tục, chờ chung, đã ở đích, đảo chiều, hoặc nhả quyền giữ cửa (nhiều Robot)
+ *   - Cache lệnh gần nhất CỦA TỪNG ROBOT để Robot gửi lại cùng Command ID không
+ *     bị xử lý lặp (command_id chỉ duy nhất trong phạm vi một Robot)
  *   - Báo cho task cửa (đánh thức) và nhận kết quả thực tế từ task cửa
  *
  * Module này KHÔNG dùng NimBLE và KHÔNG điều khiển phần cứng. Khi cần báo cho
  * Robot (trạng thái đổi, lệnh xong), nó gọi listener do gatt_server đăng ký.
  *
  * Phân luồng:
- *   - door_control_submit / door_control_reject: chỉ gọi từ callback BLE
+ *   - door_control_submit / reject / release_robot: chỉ gọi từ callback BLE
  *     (NimBLE host task), vì cache lệnh trùng không có khóa.
  *   - door_control_wait / arrived / failed: gọi từ task điều khiển cửa.
  *
@@ -36,13 +37,16 @@ typedef struct {
     uint8_t ack_status;         /* DOOR_ACK_ACCEPTED hoặc DOOR_ACK_REJECTED */
     uint8_t error_code;         /* DOOR_ERR_* */
     bool    notify_status;      /* true: nên gửi Door Status sau ACK */
-    bool    done_immediately;   /* true: cửa đã ở đích, nên gửi RESULT thành công ngay sau ACK */
+    bool    done_immediately;   /* true: lệnh xong ngay, nên gửi RESULT thành công sau ACK */
 } door_ack_t;
 
-/* Hàm gatt_server đăng ký để được báo khi cần gửi notify cho Robot. */
+/* Hàm gatt_server đăng ký để được báo khi cần gửi notify cho Robot.
+ * on_state_changed: trạng thái cửa đổi, gửi Door Status cho MỌI Robot đã xác thực.
+ * on_command_done:  RESULT của một lệnh, chỉ gửi cho Robot sở hữu lệnh (robot_id). */
 typedef struct {
     void (*on_state_changed)(void);
-    void (*on_command_done)(uint32_t command_id, bool success, uint8_t error_code);
+    void (*on_command_done)(uint16_t robot_id, uint32_t command_id,
+                            bool success, uint8_t error_code);
 } door_control_listener_t;
 
 /* Tạo semaphore đánh thức task cửa và đặt lại cache. door_id là ID của Door
@@ -56,21 +60,35 @@ void door_control_set_listener(const door_control_listener_t *listener);
 /* Phía BLE                                                                   */
 /* -------------------------------------------------------------------------- */
 
-/* Kiểm tra lần lượt: door_id/action/command_id hợp lệ -> đã xác thực -> lệnh trùng
+/* conn_handle là kết nối BLE vừa gửi lệnh; module dùng nó để biết Robot nào đã
+ * xác thực trên kết nối đó.
+ *
+ * Kiểm tra lần lượt: door_id/action/command_id hợp lệ -> đã xác thực -> lệnh trùng
  * (trả lại ACK đã lưu) -> quyền -> so sánh với trạng thái cửa:
  *   - FAULT: từ chối BUSY.  - đủ lệnh chờ: từ chối QUEUE_FULL.
  *   - đã ở đích: chấp nhận, done_immediately = true.
  *   - đang chạy đúng hướng: chấp nhận, chờ chung với lệnh đang chạy.
  *   - đứng yên ở phía đối diện hoặc cần tiếp tục: chấp nhận, đánh thức task cửa.
- *   - đang CLOSING mà nhận OPEN: chấp nhận, đảo chiều ngay; các lệnh CLOSE cũ nhận
- *     RESULT thất bại với DOOR_ERR_CANCELLED (qua listener) trước khi hàm trả về.
+ *   - đang CLOSING mà nhận OPEN: chấp nhận, đảo chiều ngay; các lệnh CLOSE cũ (kể
+ *     cả của Robot khác) nhận RESULT thất bại với DOOR_ERR_CANCELLED (qua
+ *     listener) trước khi hàm trả về.
  *   - đang OPENING mà nhận CLOSE: OPEN được ưu tiên nên lệnh CLOSE bị từ chối
- *     ngay bằng ACK với DOOR_ERR_CANCELLED, cửa vẫn mở tiếp. */
-door_ack_t door_control_submit(const door_command_t *command);
+ *     ngay bằng ACK với DOOR_ERR_CANCELLED, cửa vẫn mở tiếp.
+ *   - CLOSE khi cửa OPEN mà còn Robot KHÁC đang giữ cửa:
+ *       + người gửi cũng là holder: chấp nhận, done_immediately = true. Chỉ nhả
+ *         quyền giữ, cửa vẫn mở (Robot đọc Door Status để biết).
+ *       + người gửi không phải holder: từ chối DOOR_ERR_BUSY. */
+door_ack_t door_control_submit(uint16_t conn_handle, const door_command_t *command);
 
-/* Từ chối lệnh (và lưu vào cache như mọi lệnh bị từ chối khác). Dùng khi
- * packet sai định dạng nên không có door_command_t hợp lệ. */
-door_ack_t door_control_reject(uint32_t command_id, door_error_t error);
+/* Từ chối lệnh. Chỉ lưu vào cache khi kết nối đã xác thực (robot_id lấy từ phiên
+ * của kết nối, không tin robot_id trong packet), để Robot chưa xác thực không
+ * "đầu độc" cache của Robot khác. Dùng khi packet sai định dạng nên không có
+ * door_command_t hợp lệ. */
+door_ack_t door_control_reject(uint16_t conn_handle, uint32_t command_id, door_error_t error);
+
+/* Robot đã ngắt kết nối: thôi giữ cửa. Cửa không tự đóng. Gọi từ NimBLE host
+ * task khi disconnect (chỉ khi Robot không còn kết nối nào đã xác thực). */
+void door_control_release_robot(uint16_t robot_id);
 
 /* -------------------------------------------------------------------------- */
 /* Phía task điều khiển cửa                                                   */

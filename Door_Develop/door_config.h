@@ -17,6 +17,33 @@
 #endif
 
 /* -------------------------------------------------------------------------- */
+/* Nhiều Robot kết nối đồng thời                                              */
+/* -------------------------------------------------------------------------- */
+
+/* Số kết nối BLE đồng thời tối đa (số Robot cùng kết nối với Door Node).
+ * PHẢI <= CONFIG_BT_NIMBLE_MAX_CONNECTIONS (có static assert trong ble_server.c).
+ * Các kết nối dùng chung băng thông và connection interval của một controller,
+ * nên 3-4 là hợp lý cho nguyên mẫu trên ESP32-C6. Khi đủ số này Door Node tạm
+ * dừng quảng bá và tự quảng bá lại ngay khi có một Robot ngắt kết nối. */
+#ifndef DOOR_MAX_CONNECTIONS
+#define DOOR_MAX_CONNECTIONS       3U
+#endif
+
+/* Thời gian tối đa từ lúc một thiết bị kết nối đến lúc xác thực xong (ms).
+ * Quá hạn mà chưa xác thực thì Door Node chủ động ngắt kết nối, để thiết bị lạ
+ * hoặc Robot treo không chiếm mãi một chỗ kết nối. Phải lớn hơn
+ * ROBOT_SESSION_TIMEOUT_MS bên Robot (15000) một chút nếu muốn Robot tự ngắt
+ * trước; mặc định hai bên bằng nhau, bên nào tới trước thì ngắt. */
+#ifndef DOOR_AUTH_TIMEOUT_MS
+#define DOOR_AUTH_TIMEOUT_MS       15000U
+#endif
+
+/* Chu kỳ kiểm tra hết hạn xác thực (ms). */
+#ifndef DOOR_AUTH_CHECK_MS
+#define DOOR_AUTH_CHECK_MS         1000U
+#endif
+
+/* -------------------------------------------------------------------------- */
 /* Giả lập phần cứng cửa (CHỈ ĐỂ TEST luồng BLE khi chưa có cửa thật)         */
 /* -------------------------------------------------------------------------- */
 

@@ -1,6 +1,9 @@
 /*
  * Door Node BLE server (xem ble_server.h)
  *
+ * Hỗ trợ nhiều kết nối đồng thời (tối đa DOOR_MAX_CONNECTIONS): quảng bá được
+ * bật lại sau mỗi kết nối và chỉ tạm dừng khi đã đủ số kết nối.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "ble_server.h"
@@ -24,8 +27,13 @@
 
 #define TAG "DOOR_BLE"
 
+_Static_assert(DOOR_MAX_CONNECTIONS <= MYNEWT_VAL(BLE_MAX_CONNECTIONS),
+               "DOOR_MAX_CONNECTIONS vuot CONFIG_BT_NIMBLE_MAX_CONNECTIONS: "
+               "dat CONFIG_BT_NIMBLE_MAX_CONNECTIONS >= DOOR_MAX_CONNECTIONS");
+
 static uint8_t own_addr_type;
 static char device_name_buf[BLE_SERVER_NAME_MAX_LEN + 1U];
+static uint8_t connection_count;
 
 /* Hàm này được cung cấp bởi thành phần cấu hình lưu trữ NimBLE trong ví dụ. */
 void ble_store_config_init(void);
@@ -42,6 +50,17 @@ static void advertise(void)
     struct ble_hs_adv_fields rsp_fields;
     const char *device_name;
     int rc;
+
+    /* Đang quảng bá rồi thì thôi (ble_gap_adv_set_fields trả BUSY nếu gọi lúc này). */
+    if (ble_gap_adv_active()) {
+        return;
+    }
+    /* Hết chỗ kết nối: không quảng bá nữa, sẽ tiếp tục khi có Robot ngắt. */
+    if (connection_count >= DOOR_MAX_CONNECTIONS) {
+        ESP_LOGI(TAG, "Dat toi da %u ket noi, tam dung quang ba",
+                 (unsigned)DOOR_MAX_CONNECTIONS);
+        return;
+    }
 
     /* Gói quảng bá gồm Flags và UUID 128-bit của dịch vụ Door Node.
      * Robot quét tìm UUID này, kết nối đến Door Node, sau đó đọc Door
@@ -86,8 +105,9 @@ static void advertise(void)
         return;
     }
 
-    ESP_LOGI(TAG, "Advertising as %s; Door ID=0x%04X",
-             device_name, (unsigned int)DOOR_NODE_ID);
+    ESP_LOGI(TAG, "Advertising as %s; Door ID=0x%04X (%u/%u connections)",
+             device_name, (unsigned int)DOOR_NODE_ID,
+             (unsigned int)connection_count, (unsigned int)DOOR_MAX_CONNECTIONS);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -103,8 +123,10 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
         if (event->connect.status == 0) {
-            ESP_LOGI(TAG, "Robot connected; conn_handle=%u",
-                     (unsigned int)event->connect.conn_handle);
+            connection_count++;
+            ESP_LOGI(TAG, "Robot connected; conn_handle=%u (%u/%u)",
+                     (unsigned int)event->connect.conn_handle,
+                     (unsigned int)connection_count, (unsigned int)DOOR_MAX_CONNECTIONS);
 
             gatt_svr_on_connect(event->connect.conn_handle);
 
@@ -117,6 +139,9 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
                          (unsigned int)desc.sec_state.authenticated,
                          (unsigned int)desc.sec_state.bonded);
             }
+            /* NimBLE tự dừng quảng bá khi có kết nối: bật lại để Robot khác
+             * vẫn thấy Door Node (advertise() tự bỏ qua nếu đã đủ kết nối). */
+            advertise();
         } else {
             ESP_LOGW(TAG, "Connection failed; status=%d", event->connect.status);
             advertise();
@@ -124,11 +149,14 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_DISCONNECT:
-        ESP_LOGW(TAG, "Robot disconnected; reason=%d",
+        ESP_LOGW(TAG, "Robot disconnected; conn_handle=%u reason=%d",
+                 (unsigned int)event->disconnect.conn.conn_handle,
                  event->disconnect.reason);
-        /* Xóa phiên xác thực khi ngắt kết nối.
-         * Nếu cửa đang chuyển động, tác vụ điều khiển cửa độc lập vẫn phải
-         * tiếp tục xử lý an toàn, không phụ thuộc vào kết nối BLE. */
+        if (connection_count > 0U) {
+            connection_count--;
+        }
+        /* Chỉ xóa phiên của kết nối này. Cửa đang chuyển động vẫn tiếp tục
+         * bình thường, không phụ thuộc kết nối BLE. */
         gatt_svr_on_disconnect(event->disconnect.conn.conn_handle);
         advertise();
         return 0;
