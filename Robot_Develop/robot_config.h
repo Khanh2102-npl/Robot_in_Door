@@ -9,7 +9,9 @@
 #ifndef H_ROBOT_CONFIG_
 #define H_ROBOT_CONFIG_
 
-/* ID của Robot này (phải có trong ACL của Door Node, khác 0). */
+/* ID của Robot này (phải có trong ACL của Door Node, khác 0). Nếu chạy nhiều
+ * Robot cùng lúc, mỗi Robot PHẢI có ROBOT_ID và khóa riêng, và Door Node phải
+ * có auth_add_robot() tương ứng trong main.c. */
 #ifndef ROBOT_ID
 #define ROBOT_ID                    0x0001U
 #endif
@@ -37,8 +39,18 @@
 /* ATT MTU tối thiểu: Auth Response dài 39 byte, ghi cần MTU >= 39 + 3. */
 #define ROBOT_MIN_ATT_MTU           42U
 
-/* Thời gian tối đa từ lúc kết nối đến lúc xác thực xong (ms). */
-#define ROBOT_SESSION_TIMEOUT_MS    15000U
+/* Thời gian tối đa từ lúc kết nối đến lúc xác thực xong (ms). Cố ý NHỎ HƠN
+ * DOOR_AUTH_TIMEOUT_MS (15000) của Door Node để Robot tự phát hiện quá hạn
+ * trước và tính đó là một lần lỗi xác thực. */
+#define ROBOT_SESSION_TIMEOUT_MS    12000U
+
+/* Số lần KẾT NỐI LẠI tối đa khi xác thực lỗi (bị Door từ chối, quá hạn lúc đang
+ * xác thực, hoặc mất kết nối giữa chừng lúc xác thực). Tổng cộng Robot thử tối đa
+ * 1 + ROBOT_AUTH_MAX_RETRIES lần; vượt quá thì dừng hẳn, không quét lại nữa và
+ * robot_task nhận ROBOT_EVT_AUTH_GIVEUP. Bộ đếm về 0 mỗi khi xác thực thành công.
+ * Lỗi không thuộc xác thực (kết nối thất bại, discover lỗi, sai door_id...) vẫn
+ * quét lại như trước. */
+#define ROBOT_AUTH_MAX_RETRIES      3U
 
 /* Gửi lệnh: chờ ACK, gửi lại cùng command_id nếu không có ACK (Door Node
  * nhận biết lệnh trùng và không thực thi lặp). */

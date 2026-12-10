@@ -165,6 +165,14 @@ void robot_state_reset_session(void)
     xEventGroupSetBits(events, ROBOT_EVT_DISCONNECTED);
 }
 
+void robot_state_set_auth_giveup(void)
+{
+    state_lock();
+    st.link = ROBOT_LINK_IDLE;
+    state_unlock();
+    xEventGroupSetBits(events, ROBOT_EVT_AUTH_GIVEUP);
+}
+
 /* --------Lệnh-------- */
 uint32_t robot_state_next_command_id(void)
 {

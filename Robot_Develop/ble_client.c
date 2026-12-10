@@ -1,6 +1,12 @@
 /*
  * Robot BLE client (xem ble_client.h)
  *
+ * Kết nối lại khi lỗi xác thực bị giới hạn ROBOT_AUTH_MAX_RETRIES lần. Lỗi xác
+ * thực gồm: Door Node từ chối, quá ROBOT_SESSION_TIMEOUT_MS khi đang xác thực,
+ * không bắt đầu được xác thực, hoặc mất kết nối (kể cả do Door Node ngắt) giữa
+ * lúc đang xác thực. Vượt giới hạn thì Robot không quét lại nữa và báo
+ * ROBOT_EVT_AUTH_GIVEUP.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "ble_client.h"
@@ -31,6 +37,11 @@ static uint8_t own_addr_type;
 static bool    auto_rescan = true;
 static esp_timer_handle_t session_timer;
 
+/* Đếm lỗi xác thực liên tiếp. auth_failed_in_session được đặt từ NimBLE host
+ * task và esp_timer task, đọc/xóa ở sự kiện disconnect. */
+static uint8_t       auth_fail_count;
+static volatile bool auth_failed_in_session;
+
 void ble_store_config_init(void);
 
 static int  gap_event_cb(struct ble_gap_event *event, void *arg);
@@ -40,12 +51,15 @@ static void scan_start(void);
 static void session_timer_cb(void *arg)
 {
     uint16_t conn = robot_state_get_conn();
+    robot_link_state_t link = robot_state_get_link();
 
     (void)arg;
     /* Chỉ ngắt khi vẫn chưa xác thực xong; phiên READY không bị ảnh hưởng. */
-    if (conn != ROBOT_CONN_NONE && robot_state_get_link() != ROBOT_LINK_READY) {
-        ESP_LOGW(TAG, "Het thoi gian thiet lap phien (link=%d), ngat ket noi",
-                 (int)robot_state_get_link());
+    if (conn != ROBOT_CONN_NONE && link != ROBOT_LINK_READY) {
+        ESP_LOGW(TAG, "Het thoi gian thiet lap phien (link=%d), ngat ket noi", (int)link);
+        if (link == ROBOT_LINK_AUTHENTICATING) {
+            auth_failed_in_session = true;
+        }
         ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
     }
 }
@@ -92,10 +106,17 @@ static void on_auth_done(uint16_t conn, bool accepted, door_error_t error)
 
     if (!accepted) {
         char why[40];
+
+        auth_failed_in_session = true;
         snprintf(why, sizeof(why), "Door Node tu choi xac thuc, error=%u", (unsigned)error);
         session_fail(conn, why);
         return;
     }
+
+    /* Xác thực thành công: xóa bộ đếm lỗi. */
+    auth_fail_count = 0U;
+    auth_failed_in_session = false;
+
     rc = gatt_client_read_status(conn, on_status_read, NULL);
     if (rc != 0) {
         on_status_read(conn, rc, NULL, 0, NULL);
@@ -114,6 +135,7 @@ static void on_subscribed(uint16_t conn, int status, void *arg)
     robot_state_set_link(ROBOT_LINK_AUTHENTICATING);
     rc = auth_client_start(conn, on_auth_done);
     if (rc != 0) {
+        auth_failed_in_session = true;
         session_fail(conn, "khong bat dau duoc xac thuc");
     }
 }
@@ -165,6 +187,7 @@ static void session_begin(uint16_t conn)
 {
     int rc;
 
+    auth_failed_in_session = false;
     robot_state_set_conn(conn);
     robot_state_set_link(ROBOT_LINK_DISCOVERING);
     session_timer_arm();
@@ -270,6 +293,36 @@ static void connect_to(const ble_addr_t *addr)
     }
 }
 
+/* Xử lý khi mất kết nối: quyết định quét lại hay bỏ cuộc vì lỗi xác thực. */
+static void on_session_ended(void)
+{
+    /* Phải đọc link TRƯỚC khi robot_state_reset_session() đặt lại về IDLE. */
+    const bool auth_failed = auth_failed_in_session ||
+                             robot_state_get_link() == ROBOT_LINK_AUTHENTICATING;
+
+    auth_failed_in_session = false;
+    session_timer_cancel();
+    auth_client_abort();
+    robot_state_reset_session();
+
+    if (auth_failed) {
+        auth_fail_count++;
+        if (auth_fail_count > ROBOT_AUTH_MAX_RETRIES) {
+            ESP_LOGE(TAG, "Xac thuc loi %u lan (da thu lai %u lan), DUNG ket noi lai",
+                     (unsigned)auth_fail_count, (unsigned)ROBOT_AUTH_MAX_RETRIES);
+            auth_fail_count = 0U;
+            robot_state_set_auth_giveup();
+            return;
+        }
+        ESP_LOGW(TAG, "Loi xac thuc, ket noi lai lan %u/%u",
+                 (unsigned)auth_fail_count, (unsigned)ROBOT_AUTH_MAX_RETRIES);
+    }
+
+    if (auto_rescan) {
+        scan_start();
+    }
+}
+
 /* --------Sự kiện GAP-------- */
 static int gap_event_cb(struct ble_gap_event *event, void *arg)
 {
@@ -317,13 +370,8 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
 
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGW(TAG, "Mat ket noi; reason=%d", event->disconnect.reason);
-        session_timer_cancel();
-        auth_client_abort();
         gatt_client_on_disconnect(event->disconnect.conn.conn_handle);
-        robot_state_reset_session();
-        if (auto_rescan) {
-            scan_start();
-        }
+        on_session_ended();
         return 0;
 
     case BLE_GAP_EVENT_DISC_COMPLETE:
@@ -430,6 +478,9 @@ int ble_client_init(const char *device_name)
         ESP_LOGE(TAG, "Cannot create session timer");
         return -1;
     }
+
+    auth_fail_count = 0U;
+    auth_failed_in_session = false;
 
     ble_store_config_init();
     return 0;

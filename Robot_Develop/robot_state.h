@@ -52,6 +52,7 @@ typedef enum {
 #define ROBOT_EVT_DISCONNECTED  (1U << 1)   /* không có kết nối */
 #define ROBOT_EVT_CMD_ACK       (1U << 2)   /* đã nhận ACK của lệnh hiện tại */
 #define ROBOT_EVT_CMD_RESULT    (1U << 3)   /* lệnh hiện tại đã có kết quả cuối */
+#define ROBOT_EVT_AUTH_GIVEUP   (1U << 4)   /* xác thực lỗi quá ROBOT_AUTH_MAX_RETRIES lần, Robot đã dừng kết nối lại */
 
 typedef struct {
     robot_link_state_t link;
@@ -82,6 +83,7 @@ void               robot_state_set_door_info(const door_info_t *info);
 void               robot_state_set_door_status(const door_status_t *status);
 void               robot_state_set_ready(void);        /* link = READY, bật EVT_READY */
 void               robot_state_reset_session(void);    /* khi mất kết nối: xóa phiên, bật EVT_DISCONNECTED */
+void               robot_state_set_auth_giveup(void);  /* link = IDLE, bật EVT_AUTH_GIVEUP */
 
 /* --------Lệnh-------- */
 uint32_t robot_state_next_command_id(void);            /* luôn khác 0, không lặp sau reboot */
