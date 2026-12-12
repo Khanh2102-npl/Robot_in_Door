@@ -26,6 +26,7 @@ import struct
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import serial
@@ -43,6 +44,10 @@ ERR_NAMES = {
 
 class ProvError(Exception):
     pass
+
+
+class EnrollRejected(ProvError):
+    """Server từ chối hẳn (4xx): gửi lại y nguyên cũng vô ích, không thử lại."""
 
 
 # --------------------------------------------------------------------------- #
@@ -213,6 +218,20 @@ class HttpServer:
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 return json.load(resp)
+        except urllib.error.HTTPError as e:         # phải bắt trước URLError
+            detail = ""
+            try:
+                detail = json.load(e).get("detail", "")
+                if isinstance(detail, list):
+                    detail = "; ".join(
+                        f"{'.'.join(map(str, x.get('loc', [])))}: {x.get('msg', '')}"
+                        for x in detail)
+            except Exception:
+                pass
+            msg = f"server từ chối (HTTP {e.code}): {detail}"
+            if 400 <= e.code < 500 and e.code not in (408, 429):
+                raise EnrollRejected(msg)
+            raise ProvError(msg)
         except (urllib.error.URLError, OSError) as e:
             raise ProvError(f"enroll thất bại: {e}")
 
@@ -221,8 +240,11 @@ def make_server(a):
     if a.mock_server:
         return MockServer(a.mock_server)
     if a.server_url:
-        if not a.server_url.startswith("https://") and not a.allow_http:
-            raise ProvError("Dùng https:// (hoặc --allow-http khi thử cục bộ)")
+        u = urllib.parse.urlparse(a.server_url)
+        loopback = u.hostname in ("127.0.0.1", "localhost", "::1")
+        if not (u.scheme == "https" or (u.scheme == "http" and a.allow_http and loopback)):
+            raise ProvError("Dùng https://. http:// chỉ được phép với 127.0.0.1/localhost "
+                            "kèm --allow-http (Kp đang đi trong yêu cầu này)")
         return HttpServer(a.server_url)
     raise ProvError("Cần --mock-server FILE hoặc --server-url URL")
 
@@ -255,6 +277,9 @@ def finish_enroll(a, rec: dict) -> bool:
         try:
             server.enroll(rec)
             return True
+        except EnrollRejected as e:
+            print(f"  server từ chối, không thử lại: {e}")
+            return False
         except ProvError as e:
             print(f"  đăng ký lần {attempt} thất bại: {e}")
             time.sleep(1)
