@@ -26,6 +26,7 @@
 #include "auth_server.h"
 #include "door_state.h"
 #include "door_control.h"
+#include "provision_store.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "host/ble_hs.h"
@@ -331,6 +332,10 @@ static int gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle, struct bl
         if (attr_handle == door_info_handle) {
             uint8_t info[DOOR_INFO_LEN];
             protocol_build_info(info, DOOR_NODE_ID, (uint8_t)auth_get_mode(), 1U, 0U);
+            /* Byte cuối (reserved) = 8 bit thấp của version Kd hiện tại, 0 = chưa có Kd.
+             * Robot chỉ so sánh bằng/khác với version của Kr đang giữ để biết có cần
+             * làm mới khóa không. */
+            info[DOOR_INFO_LEN - 1U] = (uint8_t)(provision_store_kd_version() & 0xFFU);
             return append_value(ctxt->om, info, sizeof(info));
         }
 

@@ -94,6 +94,19 @@ int  auth_add_robot(uint16_t robot_id, const uint8_t key[DOOR_KEY_LEN],
                     uint8_t permission_mask);
 void auth_clear_robots(void);
 
+/* Kd của Door (32 byte), nạp từ provisioning (provision_kd.c).
+ * Khi đã có Kd, khóa HMAC của mỗi Robot là Kr = HMAC-SHA256(Kd, "robot" | robot_id
+ * LE16) do Door tự tính; key lưu trong ACL bị bỏ qua. ACL vẫn dùng để xét quyền
+ * OPEN/CLOSE. Chưa có Kd thì dùng key trong ACL như cũ (chế độ thử nghiệm).
+ * auth_set_kd và auth_clear_kd thu hồi mọi phiên đã xác thực. An toàn khi gọi từ
+ * task khác NimBLE host task. */
+/* Khi auth_set_kd được gọi lúc ĐÃ có Kd (xoay khóa), Kd cũ được giữ trong RAM
+ * thêm DOOR_KD_GRACE_MS (door_config.h): Robot còn giữ Kr đời trước vẫn xác thực được. Hết hạn
+ * hoặc Door khởi động lại thì Kd cũ bị xóa. Có thể ghi đè bằng -DDOOR_KD_GRACE_MS=... */
+void auth_set_kd(const uint8_t kd[DOOR_KEY_LEN]);
+void auth_clear_kd(void);
+bool auth_has_kd(void);
+
 #ifdef __cplusplus
 }
 #endif

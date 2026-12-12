@@ -12,6 +12,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "mbedtls/md.h"
+#include "mbedtls/platform_util.h"
 
 #define TAG "DOOR_AUTH"
 
@@ -42,6 +43,19 @@ static bool initialized;
 
 static auth_session_t sessions[DOOR_MAX_CONNECTIONS];
 static portMUX_TYPE session_lock = portMUX_INITIALIZER_UNLOCKED;
+
+/* Kd của Door (cấp qua provisioning). Có Kd thì khóa của từng Robot là
+ * Kr = HMAC-SHA256(Kd, "robot" | robot_id LE16), ACL chỉ còn dùng để xét quyền.
+ * Truy cập bằng session_lock vì auth_set_kd được gọi từ task console. */
+static uint8_t door_kd[DOOR_KEY_LEN];
+static bool kd_valid;
+
+/* Kd đời trước, chỉ giữ trong RAM (KHÔNG lưu NVS) và chỉ trong DOOR_KD_GRACE_MS
+ * kể từ lúc xoay sang Kd mới, để Robot chưa kịp làm mới Kr vẫn vào được.
+ * Door khởi động lại thì mất Kd cũ. */
+static uint8_t prev_kd[DOOR_KEY_LEN];
+static bool prev_valid;
+static uint32_t prev_expire_ms;
 
 /* -------------------------------------------------------------------------- */
 /* Helpers nội bộ                                                             */
@@ -104,6 +118,45 @@ static int calculate_auth_hmac(const uint8_t key[DOOR_KEY_LEN], uint16_t robot_i
         return -1;
     }
     return mbedtls_md_hmac(md_info, key, DOOR_KEY_LEN, input, sizeof(input), output);
+}
+
+/* Dẫn xuất Kr từ Kd hiện tại (previous = false) hoặc từ Kd đời trước còn trong
+ * thời gian ân hạn (previous = true). Trả 0 nếu OK, -1 nếu không có Kd tương ứng
+ * (chưa có, hết ân hạn) hoặc lỗi mbedTLS. */
+static int derive_robot_key(uint16_t robot_id, bool previous, uint8_t out[DOOR_KEY_LEN])
+{
+    uint8_t kd[DOOR_KEY_LEN];
+    uint8_t msg[7] = { 'r', 'o', 'b', 'o', 't',
+                       (uint8_t)(robot_id & 0xFFU), (uint8_t)(robot_id >> 8) };
+    const mbedtls_md_info_t *md_info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    const uint32_t now = now_ms();
+    bool valid;
+    int rc = -1;
+
+    portENTER_CRITICAL(&session_lock);
+    if (previous) {
+        if (prev_valid && (int32_t)(now - prev_expire_ms) >= 0) {
+            /* Hết ân hạn: xóa Kd cũ. */
+            mbedtls_platform_zeroize(prev_kd, sizeof(prev_kd));
+            prev_valid = false;
+        }
+        valid = prev_valid;
+        if (valid) {
+            memcpy(kd, prev_kd, sizeof(kd));
+        }
+    } else {
+        valid = kd_valid;
+        if (valid) {
+            memcpy(kd, door_kd, sizeof(kd));
+        }
+    }
+    portEXIT_CRITICAL(&session_lock);
+
+    if (valid && md_info != NULL) {
+        rc = mbedtls_md_hmac(md_info, kd, sizeof(kd), msg, sizeof(msg), out);
+    }
+    mbedtls_platform_zeroize(kd, sizeof(kd));
+    return rc;
 }
 
 /* Mọi lần xác thực thất bại đều hủy challenge của kết nối này: Robot phải đọc
@@ -255,13 +308,45 @@ door_error_t auth_verify_response(uint16_t conn_handle, uint16_t robot_id,
     }
 
     if (access_mode == DOOR_ACCESS_PRIVATE) {
+        uint8_t robot_key[DOOR_KEY_LEN];
+        bool use_kd;
+        bool matched;
+        int hrc;
+
         acl_index = find_robot(robot_id);
         if (acl_index < 0) {
             return auth_fail(conn_handle, DOOR_ERR_PERMISSION);
         }
-        if (calculate_auth_hmac(robot_acl[acl_index].key, robot_id, session_id,
-                                nonce, expected_hmac) != 0 ||
-            !hmac_equal(expected_hmac, hmac, DOOR_HMAC_LEN)) {
+
+        portENTER_CRITICAL(&session_lock);
+        use_kd = kd_valid;
+        portEXIT_CRITICAL(&session_lock);
+
+        if (use_kd) {
+            /* Có Kd: thử Kr đời hiện tại; không khớp thì thử Kr của Kd đời trước
+             * (nếu còn trong thời gian ân hạn). ACL chỉ dùng để xét quyền. */
+            if (derive_robot_key(robot_id, false, robot_key) != 0) {
+                return auth_fail(conn_handle, DOOR_ERR_INTERNAL);
+            }
+            hrc = calculate_auth_hmac(robot_key, robot_id, session_id, nonce, expected_hmac);
+            matched = (hrc == 0) && hmac_equal(expected_hmac, hmac, DOOR_HMAC_LEN);
+
+            if (!matched && derive_robot_key(robot_id, true, robot_key) == 0) {
+                hrc = calculate_auth_hmac(robot_key, robot_id, session_id, nonce, expected_hmac);
+                if (hrc == 0 && hmac_equal(expected_hmac, hmac, DOOR_HMAC_LEN)) {
+                    matched = true;
+                    ESP_LOGW(TAG, "Robot 0x%04X dung Kr cua Kd cu (trong thoi gian an han)",
+                             robot_id);
+                }
+            }
+        } else {
+            /* Chưa có Kd: dùng khóa mẫu trong ACL (chế độ thử nghiệm). */
+            hrc = calculate_auth_hmac(robot_acl[acl_index].key, robot_id, session_id,
+                                      nonce, expected_hmac);
+            matched = (hrc == 0) && hmac_equal(expected_hmac, hmac, DOOR_HMAC_LEN);
+        }
+        mbedtls_platform_zeroize(robot_key, sizeof(robot_key));
+        if (!matched) {
             return auth_fail(conn_handle, DOOR_ERR_AUTH);
         }
     }
@@ -433,4 +518,46 @@ void auth_clear_robots(void)
 {
     memset(robot_acl, 0, sizeof(robot_acl));
     revoke_all_sessions();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Kd (khóa gốc của Door, cấp qua provisioning)                               */
+/* -------------------------------------------------------------------------- */
+void auth_set_kd(const uint8_t kd[DOOR_KEY_LEN])
+{
+    if (kd == NULL) {
+        return;
+    }
+    portENTER_CRITICAL(&session_lock);
+    if (kd_valid) {
+        /* Xoay khóa: giữ Kd hiện tại làm "đời trước" trong thời gian ân hạn. */
+        memcpy(prev_kd, door_kd, DOOR_KEY_LEN);
+        prev_valid = true;
+        prev_expire_ms = now_ms() + (uint32_t)DOOR_KD_GRACE_MS;
+    }
+    memcpy(door_kd, kd, DOOR_KEY_LEN);
+    kd_valid = true;
+    portEXIT_CRITICAL(&session_lock);
+    revoke_all_sessions();      /* phiên cũ phải xác thực lại */
+}
+
+void auth_clear_kd(void)
+{
+    portENTER_CRITICAL(&session_lock);
+    mbedtls_platform_zeroize(door_kd, sizeof(door_kd));
+    mbedtls_platform_zeroize(prev_kd, sizeof(prev_kd));
+    kd_valid = false;
+    prev_valid = false;
+    portEXIT_CRITICAL(&session_lock);
+    revoke_all_sessions();
+}
+
+bool auth_has_kd(void)
+{
+    bool valid;
+
+    portENTER_CRITICAL(&session_lock);
+    valid = kd_valid;
+    portEXIT_CRITICAL(&session_lock);
+    return valid;
 }

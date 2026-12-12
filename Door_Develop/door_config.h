@@ -44,6 +44,19 @@
 #endif
 
 /* -------------------------------------------------------------------------- */
+/* Xoay khóa Kd                                                               */
+/* -------------------------------------------------------------------------- */
+
+/* Thời gian ân hạn (ms): sau khi Door nhận Kd mới, Kd đời trước vẫn được chấp
+ * nhận thêm khoảng này để Robot chưa kịp làm mới Kr vẫn xác thực được. Kd cũ chỉ
+ * giữ trong RAM nên Door khởi động lại là mất. Ngắn hơn thì thu hồi nhanh hơn,
+ * dài hơn thì Robot offline ít bị kẹt hơn. Có thể ghi đè bằng
+ * -DDOOR_KD_GRACE_MS=60000 (1 phút, để thử). */
+#ifndef DOOR_KD_GRACE_MS
+#define DOOR_KD_GRACE_MS           (24UL * 60UL * 60UL * 1000UL)   /* 24 giờ */
+#endif
+
+/* -------------------------------------------------------------------------- */
 /* Giả lập phần cứng cửa (CHỈ ĐỂ TEST luồng BLE khi chưa có cửa thật)         */
 /* -------------------------------------------------------------------------- */
 

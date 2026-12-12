@@ -31,6 +31,9 @@
 #include "door_control.h"
 #include "door_task.h"
 #include "ble_server.h"
+#include "provision_store.h"
+#include "provision_kd.h"
+#include "provision_console.h"
 
 #define TAG                         "DOOR_NODE"
 #define DEVICE_NAME                 "DOOR-NODE-0001"
@@ -45,7 +48,7 @@
  * Khóa không được truyền qua BLE; auth_server.c sử dụng khóa để kiểm tra phản hồi
  * xác thực thử thách HMAC-SHA256 do Robot gửi đến.
  */
-static const uint8_t demo_robot_01_key[DOOR_KEY_LEN] = {
+static const uint8_t demo_door_key[DOOR_KEY_LEN] = {
     0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
     0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,
     0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
@@ -86,12 +89,27 @@ void app_main(void)
      * từ vùng NVS được bảo vệ trong phiên bản phát triển tiếp theo.
      */
     auth_set_mode(DOOR_ACCESS_PRIVATE);
-    rc = auth_add_robot(0x0001U, demo_robot_01_key,
+    rc = auth_add_robot(0x0001U, demo_door_key,
                         DOOR_PERMISSION_OPEN | DOOR_PERMISSION_CLOSE);
     if (rc != 0) {
         ESP_LOGE(TAG, "Cannot add demo Robot to Door ACL; rc=%d", rc);
         return;
     }
+
+    rc = auth_add_robot(0x0002U, demo_door_key,
+                        DOOR_PERMISSION_OPEN | DOOR_PERMISSION_CLOSE);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Cannot add demo Robot 2 to Door ACL; rc=%d", rc);
+        return;
+    }
+
+    /* Provisioning: đọc Kp/Kd từ NVS; nếu đã có Kd thì auth_server dùng Kr dẫn xuất
+     * thay cho khóa mẫu ở trên. Phải gọi SAU auth_init(). */
+    if (provision_store_init() != 0) {
+        ESP_LOGE(TAG, "Provision store initialization failed");
+        return;
+    }
+    provision_kd_load();
 
     /* Khởi tạo bộ kiểm tra lệnh và cơ chế đánh thức task điều khiển cửa. */
     rc = door_control_init(DOOR_NODE_ID);
@@ -111,6 +129,13 @@ void app_main(void)
     rc = door_task_start();
     if (rc != 0) {
         ESP_LOGE(TAG, "Door task start failed; rc=%d", rc);
+        return;
+    }
+
+    /* Console provisioning trên UART0 (cổng CH343) để Provisioning Station nạp Kp. */
+    rc = provision_console_start();
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Provision console start failed; rc=%d", rc);
         return;
     }
 
