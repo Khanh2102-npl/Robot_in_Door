@@ -173,6 +173,11 @@ void robot_state_set_auth_giveup(void)
     xEventGroupSetBits(events, ROBOT_EVT_AUTH_GIVEUP);
 }
 
+void robot_state_clear_giveup(void)
+{
+    xEventGroupClearBits(events, ROBOT_EVT_AUTH_GIVEUP);
+}
+
 /* --------Lệnh-------- */
 uint32_t robot_state_next_command_id(void)
 {

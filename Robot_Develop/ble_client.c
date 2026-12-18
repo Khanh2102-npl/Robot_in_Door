@@ -1,11 +1,19 @@
 /*
  * Robot BLE client (xem ble_client.h)
  *
+ * Theo nhiệm vụ: ble_client_connect_door(door_id) đặt Door đích, lấy Kr của Door
+ * đó (xin server nếu chưa có) rồi quét và kết nối.
+ *
+ * Xin Kr:
+ *   - Chưa có Kr của Door: xin trước khi quét (Kr mới, không xin lại nữa).
+ *   - Door trả DOOR_ERR_AUTH khi đang dùng Kr đã lưu: ngắt kết nối, xin Kr mới,
+ *     kết nối lại đúng một lần. Lần hai vẫn lỗi thì tính là lỗi xác thực thường.
+ *   - Kr chỉ được ghi NVS sau khi xác thực thành công (kr_client_commit).
+ *
  * Kết nối lại khi lỗi xác thực bị giới hạn ROBOT_AUTH_MAX_RETRIES lần. Lỗi xác
  * thực gồm: Door Node từ chối, quá ROBOT_SESSION_TIMEOUT_MS khi đang xác thực,
- * không bắt đầu được xác thực, hoặc mất kết nối (kể cả do Door Node ngắt) giữa
- * lúc đang xác thực. Vượt giới hạn thì Robot không quét lại nữa và báo
- * ROBOT_EVT_AUTH_GIVEUP.
+ * không bắt đầu được xác thực, hoặc mất kết nối giữa lúc đang xác thực. Vượt giới
+ * hạn thì Robot không quét lại nữa và báo ROBOT_EVT_AUTH_GIVEUP.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -17,6 +25,9 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "mbedtls/platform_util.h"
 
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -26,6 +37,7 @@
 
 #include "auth_client.h"
 #include "gatt_client.h"
+#include "kr_client.h"
 #include "robot_config.h"
 #include "robot_state.h"
 
@@ -34,13 +46,22 @@
 #define CONNECT_TIMEOUT_MS  30000
 
 static uint8_t own_addr_type;
-static bool    auto_rescan = true;
+static bool    auto_rescan = false;
 static esp_timer_handle_t session_timer;
+
+/* Door của nhiệm vụ hiện tại. */
+static volatile uint16_t target_door_id = TARGET_DOOR_ID;
 
 /* Đếm lỗi xác thực liên tiếp. auth_failed_in_session được đặt từ NimBLE host
  * task và esp_timer task, đọc/xóa ở sự kiện disconnect. */
 static uint8_t       auth_fail_count;
 static volatile bool auth_failed_in_session;
+
+#if ROBOT_USE_SERVER_KR
+static volatile bool kr_refresh_pending;   /* đã ngắt kết nối để đi xin Kr mới */
+static volatile bool kr_task_running;
+static volatile bool kr_fresh;             /* Kr đang dùng vừa xin trong nhiệm vụ này */
+#endif
 
 void ble_store_config_init(void);
 
@@ -79,6 +100,45 @@ static void session_timer_cancel(void)
     }
 }
 
+/* --------Xin Kr từ server (task riêng: Wi-Fi + TLS chặn và cần stack lớn)-------- */
+#if ROBOT_USE_SERVER_KR
+static void kr_task(void *arg)
+{
+    uint8_t key[KR_LEN];
+    const uint16_t door = target_door_id;
+
+    (void)arg;
+    if (kr_client_fetch(door) == KR_OK && kr_client_get_key(door, key) == 0) {
+        auth_client_set_key(key);
+        kr_fresh = true;
+        ESP_LOGI(TAG, "Co Kr cua Door 0x%04X (version=%lu), bat dau quet",
+                 (unsigned)door, (unsigned long)kr_client_version(door));
+        if (auto_rescan) {
+            scan_start();
+        }
+    } else {
+        ESP_LOGE(TAG, "Khong xin duoc Kr cua Door 0x%04X, bo nhiem vu", (unsigned)door);
+        robot_state_set_auth_giveup();
+    }
+    mbedtls_platform_zeroize(key, sizeof(key));
+    kr_task_running = false;
+    vTaskDelete(NULL);
+}
+
+static void kr_task_start(void)
+{
+    if (kr_task_running) {
+        return;
+    }
+    kr_task_running = true;
+    if (xTaskCreate(kr_task, "kr_task", 8192, NULL, 4, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Khong tao duoc task xin Kr");
+        kr_task_running = false;
+        robot_state_set_auth_giveup();
+    }
+}
+#endif
+
 /* --------Điều phối phiên: discover -> info -> subscribe -> auth -> READY-------- */
 static void session_fail(uint16_t conn, const char *reason)
 {
@@ -107,15 +167,28 @@ static void on_auth_done(uint16_t conn, bool accepted, door_error_t error)
     if (!accepted) {
         char why[40];
 
+#if ROBOT_USE_SERVER_KR
+        /* Kr đã lưu có thể cũ (Door xoay Kd) hoặc sai: xin Kr mới đúng một lần mỗi
+         * nhiệm vụ. Không tính vào bộ đếm lỗi xác thực. Nếu Kr vừa xin xong mà vẫn
+         * sai thì xin lại cũng vô ích. */
+        if (error == DOOR_ERR_AUTH && !kr_fresh) {
+            kr_refresh_pending = true;
+            session_fail(conn, "xac thuc sai, se xin Kr moi");
+            return;
+        }
+#endif
         auth_failed_in_session = true;
         snprintf(why, sizeof(why), "Door Node tu choi xac thuc, error=%u", (unsigned)error);
         session_fail(conn, why);
         return;
     }
 
-    /* Xác thực thành công: xóa bộ đếm lỗi. */
+    /* Xác thực thành công: xóa bộ đếm lỗi, lưu Kr (nếu vừa xin) vào NVS. */
     auth_fail_count = 0U;
     auth_failed_in_session = false;
+#if ROBOT_USE_SERVER_KR
+    kr_client_commit(target_door_id);
+#endif
 
     rc = gatt_client_read_status(conn, on_status_read, NULL);
     if (rc != 0) {
@@ -133,7 +206,7 @@ static void on_subscribed(uint16_t conn, int status, void *arg)
         return;
     }
     robot_state_set_link(ROBOT_LINK_AUTHENTICATING);
-    rc = auth_client_start(conn, on_auth_done);
+    rc = auth_client_start(conn, target_door_id, on_auth_done);
     if (rc != 0) {
         auth_failed_in_session = true;
         session_fail(conn, "khong bat dau duoc xac thuc");
@@ -153,8 +226,8 @@ static void on_info_read(uint16_t conn, int status, const uint8_t *data, uint16_
     ESP_LOGI(TAG, "Door Info: door_id=0x%04X mode=%s fw=%u.%u", (unsigned)info.door_id,
              info.access_mode == DOOR_ACCESS_PRIVATE ? "PRIVATE" : "PUBLIC",
              (unsigned)info.fw_major, (unsigned)info.fw_minor);
-    if (info.door_id != TARGET_DOOR_ID) {
-        ESP_LOGW(TAG, "Day khong phai Door Node can tim (0x%04X)", (unsigned)TARGET_DOOR_ID);
+    if (info.door_id != target_door_id) {
+        ESP_LOGW(TAG, "Day khong phai Door Node can tim (0x%04X)", (unsigned)target_door_id);
         session_fail(conn, "sai door_id");
         return;
     }
@@ -245,7 +318,7 @@ static void scan_start(void)
         return;
     }
     robot_state_set_link(ROBOT_LINK_SCANNING);
-    ESP_LOGI(TAG, "Dang quet Door Node (door_id=0x%04X)...", (unsigned)TARGET_DOOR_ID);
+    ESP_LOGI(TAG, "Dang quet Door Node (door_id=0x%04X)...", (unsigned)target_door_id);
 }
 
 static bool adv_has_door_service(const uint8_t *data, uint8_t len)
@@ -293,17 +366,33 @@ static void connect_to(const ble_addr_t *addr)
     }
 }
 
-/* Xử lý khi mất kết nối: quyết định quét lại hay bỏ cuộc vì lỗi xác thực. */
+/* Xử lý khi mất kết nối: xin Kr mới, quét lại, hoặc bỏ cuộc vì lỗi xác thực. */
 static void on_session_ended(void)
 {
+#if ROBOT_USE_SERVER_KR
+    const bool refresh = kr_refresh_pending;
+#endif
     /* Phải đọc link TRƯỚC khi robot_state_reset_session() đặt lại về IDLE. */
     const bool auth_failed = auth_failed_in_session ||
                              robot_state_get_link() == ROBOT_LINK_AUTHENTICATING;
 
+#if ROBOT_USE_SERVER_KR
+    kr_refresh_pending = false;
+#endif
     auth_failed_in_session = false;
     session_timer_cancel();
     auth_client_abort();
     robot_state_reset_session();
+
+#if ROBOT_USE_SERVER_KR
+    if (refresh) {
+        if (auto_rescan) {
+            ESP_LOGW(TAG, "Xin Kr moi cua Door 0x%04X roi ket noi lai", (unsigned)target_door_id);
+            kr_task_start();
+        }
+        return;                 /* lần xin Kr này không tính vào lỗi xác thực */
+    }
+#endif
 
     if (auth_failed) {
         auth_fail_count++;
@@ -417,7 +506,8 @@ static void on_sync(void)
         ESP_LOGE(TAG, "Cannot infer BLE address type; rc=%d", rc);
         return;
     }
-    scan_start();
+    /* Không tự quét: chỉ quét khi có nhiệm vụ (ble_client_connect_door). */
+    ESP_LOGI(TAG, "BLE san sang, cho nhiem vu");
 }
 
 static void host_task(void *param)
@@ -489,6 +579,72 @@ int ble_client_init(const char *device_name)
 void ble_client_start(void)
 {
     nimble_port_freertos_init(host_task);
+}
+
+int ble_client_connect_door(uint16_t door_id)
+{
+#if ROBOT_USE_SERVER_KR
+    uint8_t key[KR_LEN];
+#endif
+
+    if (door_id == 0U) {
+        return BLE_HS_EINVAL;
+    }
+    if (!ble_hs_synced()) {
+        return BLE_HS_ENOTSYNCED;
+    }
+#if ROBOT_USE_SERVER_KR
+    if (kr_task_running) {
+        return BLE_HS_EBUSY;
+    }
+#endif
+    if (robot_state_get_link() != ROBOT_LINK_IDLE) {
+        return BLE_HS_EBUSY;
+    }
+
+    target_door_id = door_id;
+    auth_fail_count = 0U;
+    auth_failed_in_session = false;
+    auto_rescan = true;
+    robot_state_clear_giveup();
+
+#if ROBOT_USE_SERVER_KR
+    kr_refresh_pending = false;
+    kr_fresh = false;
+    if (kr_client_get_key(door_id, key) == 0) {
+        auth_client_set_key(key);               /* có Kr lưu từ trước: dùng ngay */
+        mbedtls_platform_zeroize(key, sizeof(key));
+        ESP_LOGI(TAG, "Dung Kr da luu cua Door 0x%04X (version=%lu)", (unsigned)door_id,
+                 (unsigned long)kr_client_version(door_id));
+        scan_start();
+    } else {
+        mbedtls_platform_zeroize(key, sizeof(key));
+        ESP_LOGI(TAG, "Chua co Kr cua Door 0x%04X, xin tu server", (unsigned)door_id);
+        kr_fresh = true;                        /* Kr sắp xin là mới: sai thì không xin lại */
+        kr_task_start();
+    }
+#else
+    scan_start();
+#endif
+    return 0;
+}
+
+void ble_client_cancel(void)
+{
+    uint16_t conn;
+
+    auto_rescan = false;
+#if ROBOT_USE_SERVER_KR
+    kr_refresh_pending = false;
+#endif
+    (void)ble_gap_disc_cancel();        /* lỗi nếu không đang quét: bỏ qua */
+    (void)ble_gap_conn_cancel();        /* lỗi nếu không đang kết nối: bỏ qua */
+    conn = robot_state_get_conn();
+    if (conn != ROBOT_CONN_NONE) {
+        ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
+    } else {
+        robot_state_set_link(ROBOT_LINK_IDLE);
+    }
 }
 
 void ble_client_set_auto_rescan(bool enable)

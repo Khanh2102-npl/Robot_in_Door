@@ -4,14 +4,13 @@
  *
  * Vai trò trong phiên bản nguyên mẫu hiện tại:
  *   - Robot là BLE Central / GATT Client; Door Node là BLE Peripheral / GATT Server.
- *   - Robot kết nối trực tiếp với Door Node (chưa dùng API Server hoặc MQTT).
- *   - Door Node nhận nhiều Robot cùng lúc. Mỗi Robot có ROBOT_ID và khóa riêng,
- *     command_id chỉ duy nhất trong phạm vi một Robot.
+ *   - Robot đi qua NHIỀU Door: mỗi nhiệm vụ gọi go_through_door(door_id). Mỗi Door
+ *     có Kr riêng, lấy từ API Server lần đầu (hoặc khi Door trả lỗi xác thực) và
+ *     lưu NVS sau khi xác thực thành công (xem kr_client.h, ble_client.c).
  *   - Các mô-đun: protocol.c (định dạng gói tin, dùng chung với Door Node),
  *     ble_client.c (scan, kết nối, điều phối phiên), gatt_client.c (khám phá và
- *     truy cập GATT), auth_client.c (xác thực HMAC), robot_state.c (trạng thái
- *     Robot). Tệp này chỉ khởi tạo các mô-đun theo thứ tự và chạy kịch bản thử
- *     nghiệm (robot_task).
+ *     truy cập GATT), auth_client.c (xác thực HMAC), kr_client.c (xin Kr từ
+ *     server), robot_state.c (trạng thái Robot).
  *
  * Quy tắc "giữ cửa" của Door Node (xem door_state.h bên Door):
  *   - OPEN được chấp nhận thì Robot này trở thành người giữ cửa mở.
@@ -31,22 +30,24 @@
 #include "freertos/task.h"
 #include "nvs_flash.h"
 
+#include "host/ble_hs.h"            /* BLE_HS_ENOTSYNCED, BLE_HS_* */
+
 #include "auth_client.h"
 #include "ble_client.h"
+#include "kr_client.h"
 #include "protocol.h"
 #include "robot_config.h"
 #include "robot_state.h"
-#include "robot_store.h"
-#include "robot_provision_console.h"
 
 #define TAG                 "ROBOT"
 #define ROBOT_TASK_STACK    4096
 #define ROBOT_TASK_PRIORITY 5
 
-/* Mã lỗi DOOR_ERR_CANCELLED của Door Node (protocol.h phía Door). protocol.h của
- * Robot chưa có enum này nên khai báo cục bộ; có thể bỏ khi đồng bộ protocol.h. */
+/* Mã lỗi DOOR_ERR_CANCELLED của Door Node (protocol.h phía Door). */
 #define ROBOT_ERR_CANCELLED 0x09U
 
+/* Khóa mặc định, chỉ dùng khi ROBOT_USE_SERVER_KR = 0 (Door ở chế độ thử nghiệm,
+ * chưa có Kd). Khi dùng server, mỗi nhiệm vụ đặt lại khóa theo Kr của Door. */
 static const uint8_t door_key[DOOR_KEY_LEN] = ROBOT_DOOR_KEY_INIT;
 
 static const char *door_error_text(uint8_t error)
@@ -61,13 +62,13 @@ static const char *door_error_text(uint8_t error)
     }
 }
 
-/* Gửi một lệnh và chờ kết quả cuối. Trả true nếu Door Node báo SUCCESS.
- * Chạy trong task ứng dụng nên được phép chặn. */
-static bool run_command(door_action_t action)
+/* Gửi một lệnh tới Door door_id và chờ kết quả cuối. Trả true nếu Door Node báo
+ * SUCCESS. Chạy trong task ứng dụng nên được phép chặn. */
+static bool run_command(uint16_t door_id, door_action_t action)
 {
     door_command_t command = {
         .robot_id   = ROBOT_ID,
-        .door_id    = TARGET_DOOR_ID,
+        .door_id    = door_id,
         .sequence   = robot_state_next_sequence(),
         .command_id = robot_state_next_command_id(),
         .action     = action,
@@ -143,50 +144,72 @@ static void log_door_after_close(void)
     }
 }
 
-/* Task ứng dụng: chờ phiên sẵn sàng rồi thực hiện kịch bản thử nghiệm. */
+/* Một nhiệm vụ "đi qua Door door_id": kết nối + xác thực (tự xin Kr nếu cần),
+ * OPEN, giữ, CLOSE, rồi ngắt kết nối. Trả true nếu cả hai lệnh thành công.
+ * Khi tích hợp điều hướng thật, gọi hàm này (hoặc tách OPEN/CLOSE ra) từ task
+ * điều hướng. */
+static bool go_through_door(uint16_t door_id)
+{
+    EventBits_t bits;
+    bool ok = false;
+    int rc = BLE_HS_ENOTSYNCED;
+
+    ESP_LOGI(TAG, "Nhiem vu: di qua Door 0x%04X", (unsigned)door_id);
+
+    /* BLE host có thể chưa đồng bộ ngay sau khi khởi động: thử lại vài lần. */
+    for (int i = 0; i < 10 && rc == BLE_HS_ENOTSYNCED; ++i) {
+        rc = ble_client_connect_door(door_id);
+        if (rc == BLE_HS_ENOTSYNCED) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
+    }
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Khong bat dau duoc ket noi Door 0x%04X; rc=%d", (unsigned)door_id, rc);
+        return false;
+    }
+
+    bits = robot_state_wait(ROBOT_EVT_READY | ROBOT_EVT_AUTH_GIVEUP,
+                            pdMS_TO_TICKS(ROBOT_MISSION_CONNECT_TIMEOUT_MS));
+    if (bits & ROBOT_EVT_READY) {
+        ESP_LOGI(TAG, "Da xac thuc voi Door Node 0x%04X", (unsigned)door_id);
+        ok = run_command(door_id, DOOR_ACTION_OPEN);
+        if (ok) {
+            vTaskDelay(pdMS_TO_TICKS(ROBOT_DEMO_HOLD_MS));
+            ok = run_command(door_id, DOOR_ACTION_CLOSE);
+            if (ok) {
+                log_door_after_close();
+            }
+        }
+    } else if (bits & ROBOT_EVT_AUTH_GIVEUP) {
+        ESP_LOGE(TAG, "Khong xac thuc duoc voi Door 0x%04X (khong xin duoc Kr hoac Kr van sai). "
+                      "Kiem tra ROBOT_ID/token tren server va Kd cua Door.",
+                 (unsigned)door_id);
+    } else {
+        ESP_LOGE(TAG, "Het thoi gian ket noi Door 0x%04X", (unsigned)door_id);
+    }
+
+    /* Giải phóng một chỗ kết nối trên Door Node (Door cũng tự thôi giữ cửa). */
+    ble_client_cancel();
+    robot_state_wait(ROBOT_EVT_DISCONNECTED, pdMS_TO_TICKS(5000));
+    return ok;
+}
+
+/* Task ứng dụng: chạy kịch bản thử nghiệm qua lần lượt các Door. */
 static void robot_task(void *arg)
 {
     (void)arg;
 
-    for (;;) {
-        EventBits_t bits = robot_state_wait(ROBOT_EVT_READY | ROBOT_EVT_AUTH_GIVEUP,
-                                            portMAX_DELAY);
-
-        if (bits & ROBOT_EVT_AUTH_GIVEUP) {
-            /* Xác thực lỗi quá ROBOT_AUTH_MAX_RETRIES lần: ble_client đã ngừng quét
-             * và kết nối lại. Kiểm tra ROBOT_ID/khóa có trong ACL của Door Node,
-             * rồi reset Robot. */
-            ESP_LOGE(TAG, "Xac thuc Door Node 0x%04X that bai nhieu lan, Robot dung ket noi. "
-                          "Kiem tra ROBOT_ID/khoa trong ACL cua Door Node roi khoi dong lai.",
-                     (unsigned)TARGET_DOOR_ID);
-            vTaskDelay(portMAX_DELAY);
-            continue;
-        }
-
-        ESP_LOGI(TAG, "Da xac thuc voi Door Node 0x%04X", (unsigned)TARGET_DOOR_ID);
-
 #if ROBOT_DEMO_AUTO_COMMAND
-        if (run_command(DOOR_ACTION_OPEN)) {
-            vTaskDelay(pdMS_TO_TICKS(ROBOT_DEMO_HOLD_MS));
-            if (run_command(DOOR_ACTION_CLOSE)) {
-                log_door_after_close();
-            }
-        }
-        /* Kịch bản chạy một lần: ngắt kết nối để giải phóng một chỗ kết nối trên
-         * Door Node (Door Node cũng tự thôi giữ cửa của Robot này), không quét lại. */
-        ble_client_set_auto_rescan(false);
-        ble_client_disconnect();
-        robot_state_wait(ROBOT_EVT_DISCONNECTED, pdMS_TO_TICKS(5000));
-        ESP_LOGI(TAG, "Hoan tat kich ban thu nghiem");
-        vTaskDelay(portMAX_DELAY);
-#else
-        /* Tích hợp thực tế: gọi run_command() từ logic điều hướng của Robot,
-         * rồi chờ mất kết nối (hoặc chủ động ngắt) trước khi vòng lại. Nếu CLOSE
-         * trả SUCCESS nhưng cửa còn mở (log_door_after_close) thì Robot khác vẫn
-         * đang dùng cửa: không cần gửi CLOSE lại. */
-        robot_state_wait(ROBOT_EVT_DISCONNECTED, portMAX_DELAY);
-#endif
+    /* Thêm Door khác vào đây để thử đi qua nhiều Door (mỗi Door cần có Kd trên
+     * server và Robot có trong ACL của Door đó). */
+    static const uint16_t demo_doors[] = { TARGET_DOOR_ID };
+
+    for (size_t i = 0; i < sizeof(demo_doors) / sizeof(demo_doors[0]); ++i) {
+        (void)go_through_door(demo_doors[i]);
     }
+    ESP_LOGI(TAG, "Hoan tat kich ban thu nghiem");
+#endif
+    vTaskDelay(portMAX_DELAY);
 }
 
 void app_main(void)
@@ -194,7 +217,8 @@ void app_main(void)
     esp_err_t err;
     int rc;
 
-    /* Khởi tạo NVS: NimBLE lưu bonding, robot_state lưu bộ đếm command_id. */
+    /* Khởi tạo NVS: NimBLE lưu bonding, robot_state lưu bộ đếm command_id,
+     * kr_client lưu Kr của từng Door. */
     err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -208,13 +232,13 @@ void app_main(void)
         return;
     }
 
-    rc = robot_provision_console_start();
-    if (rc != 0) {
-        ESP_LOGE(TAG, "Provision console start failed; rc=%d", rc); 
-        return; 
-    }
-
     auth_client_init(ROBOT_ID, door_key);
+
+    rc = kr_client_init();
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Kr client initialization failed; rc=%d", rc);
+        return;
+    }
 
     rc = ble_client_init(ROBOT_DEVICE_NAME);
     if (rc != 0) {
@@ -230,6 +254,6 @@ void app_main(void)
 
     ble_client_start();
 
-    ESP_LOGI(TAG, "Robot ready: Robot ID=0x%04X, target Door ID=0x%04X, auth retries=%u",
-             (unsigned)ROBOT_ID, (unsigned)TARGET_DOOR_ID, (unsigned)ROBOT_AUTH_MAX_RETRIES);
+    ESP_LOGI(TAG, "Robot ready: Robot ID=0x%04X, auth retries=%u",
+             (unsigned)ROBOT_ID, (unsigned)ROBOT_AUTH_MAX_RETRIES);
 }

@@ -4,8 +4,17 @@ set(srcs "main.c"
          "auth_client.c"
          "robot_state.c"
          "protocol.c"
-         "robot_provision_console.c" 
-         "robot_store.c" )
+         "kr_client.c")
 
 idf_component_register(SRCS "${srcs}"
-                       INCLUDE_DIRS ".")
+                       INCLUDE_DIRS "."
+                       PRIV_REQUIRES json
+                                     esp_wifi
+                                     esp_netif
+                                     esp_event
+                                     esp_http_client
+                                     esp-tls
+                                     mbedtls
+                                     nvs_flash
+                                     bt
+                                     esp_timer)
