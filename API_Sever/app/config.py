@@ -15,6 +15,7 @@ class Settings:
     kek: bytes              # khóa chủ 32 byte, chỉ nằm trong biến môi trường
     admin_key: str
     token_ttl_hours: int = 24
+    request_skew_seconds: int = 60   # độ lệch giờ tối đa của request Robot (chống phát lại)
 
 
 def load_settings() -> Settings:
@@ -40,9 +41,17 @@ def load_settings() -> Settings:
     if not 1 <= ttl <= 24 * 30:
         raise ConfigError("TOKEN_TTL_HOURS phải trong khoảng 1..720")
 
+    try:
+        skew = int(os.environ.get("REQUEST_SKEW_SECONDS", "60"))
+    except ValueError:
+        raise ConfigError("REQUEST_SKEW_SECONDS phải là số nguyên")
+    if not 5 <= skew <= 600:
+        raise ConfigError("REQUEST_SKEW_SECONDS phải trong khoảng 5..600")
+
     return Settings(
         database_url=os.environ.get("DATABASE_URL", "sqlite:///./api_server.db"),
         kek=kek,
         admin_key=admin_key,
         token_ttl_hours=ttl,
+        request_skew_seconds=skew,
     )

@@ -1,4 +1,8 @@
-"""API Server - giai đoạn 1: quản lý Door, token đăng ký, enroll từ Provisioning Station.
+"""API Server - quản lý Door, Robot, token đăng ký, cấp khóa.
+
+Giai đoạn 1: Door, enrollment token, enroll từ Provisioning Station.
+Giai đoạn 3 (làm trước giai đoạn 2): đăng ký Robot, quyền Robot-Door, Kd tối thiểu,
+Robot xin Kr (xem robots.py và docs/robot_api.md).
 
 Chạy:  uvicorn app.main:create_app --factory --port 8000
 """
@@ -19,6 +23,7 @@ from .config import Settings, load_settings
 from .crypto import KeyVault, compute_kcv, hash_token, parse_door_num
 from .db import (STATUS_REGISTERED, STATUS_UNPROVISIONED, AuditLog, Base, Door,
                  EnrollmentToken, make_engine, utcnow)
+from .robots import register_routes as register_robot_routes
 from .schemas import (AuditOut, DoorCreate, DoorOut, EnrollRequest, EnrollResponse,
                       TokenIssued)
 
@@ -36,7 +41,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     Base.metadata.create_all(engine)            # sau này đổi sang Alembic
     SessionLocal = sessionmaker(engine, expire_on_commit=False)
 
-    app = FastAPI(title="Door-Robot API Server", version="0.1.0")
+    app = FastAPI(title="Door-Robot API Server", version="0.2.0")
     app.state.SessionLocal = SessionLocal
     app.state.vault = vault
 
@@ -239,5 +244,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         rows = db.scalars(select(AuditLog).order_by(AuditLog.id.desc()).limit(limit))
         return [AuditOut(ts=_iso(r.ts), actor=r.actor, action=r.action,
                          door_id=r.door_id, detail=r.detail) for r in rows]
+
+    # ---- Robot, quyền Robot-Door, Kd, cấp Kr ----------------------------------
+    register_robot_routes(app, settings=settings, vault=vault, get_db=get_db,
+                          require_admin=require_admin, audit=audit)
 
     return app
