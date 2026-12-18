@@ -36,6 +36,8 @@
 #include "protocol.h"
 #include "robot_config.h"
 #include "robot_state.h"
+#include "robot_store.h"
+#include "robot_provision_console.h"
 
 #define TAG                 "ROBOT"
 #define ROBOT_TASK_STACK    4096
@@ -204,6 +206,12 @@ void app_main(void)
     if (rc != 0) {
         ESP_LOGE(TAG, "Robot state initialization failed; rc=%d", rc);
         return;
+    }
+
+    rc = robot_provision_console_start();
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Provision console start failed; rc=%d", rc); 
+        return; 
     }
 
     auth_client_init(ROBOT_ID, door_key);
