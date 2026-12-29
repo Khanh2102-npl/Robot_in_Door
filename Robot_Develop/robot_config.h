@@ -4,14 +4,17 @@
  * Nơi duy nhất chứa các hằng số cấu hình riêng của Robot (tương ứng
  * door_config.h bên Door Node).
  *
+ * Danh tính (robot_id) và khóa Ka của Robot KHÔNG nằm ở đây nữa: Provisioning Station
+ * nạp vào NVS (xem robot_store.h). WiFi, địa chỉ server, NTP đặt trong `idf.py menuconfig`
+ * (menu "Robot Configuration"), nên mật khẩu không nằm trong mã nguồn.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 #ifndef H_ROBOT_CONFIG_
 #define H_ROBOT_CONFIG_
 
-/* ID của Robot này (phải có trong ACL của Door Node, khác 0). Nếu chạy nhiều
- * Robot cùng lúc, mỗi Robot PHẢI có ROBOT_ID và khóa riêng, và Door Node phải
- * có auth_add_robot() tương ứng trong main.c. */
+/* ID của Robot trong chế độ thử nghiệm dùng khóa mẫu (ROBOT_USE_SERVER_KR = 0). Khi dùng
+ * server (mặc định), robot_id lấy từ NVS do provision-robot nạp, hằng số này bị bỏ qua. */
 #ifndef ROBOT_ID
 #define ROBOT_ID                    0x0001U
 #endif
@@ -44,13 +47,13 @@
  * trước và tính đó là một lần lỗi xác thực. */
 #define ROBOT_SESSION_TIMEOUT_MS    12000U
 
-/* Số lần KẾT NỐI LẠI tối đa khi xác thực lỗi (bị Door từ chối, quá hạn lúc đang
- * xác thực, hoặc mất kết nối giữa chừng lúc xác thực). Tổng cộng Robot thử tối đa
+/* Số lần KẾT NỐI LẠI tối đa khi xác thực lỗi "tạm thời" (quá hạn lúc đang xác thực, mất
+ * kết nối giữa chừng, Door trả INVALID/INTERNAL). Tổng cộng Robot thử tối đa
  * 1 + ROBOT_AUTH_MAX_RETRIES lần; vượt quá thì dừng hẳn, không quét lại nữa và
- * robot_task nhận ROBOT_EVT_AUTH_GIVEUP. Bộ đếm về 0 mỗi khi xác thực thành công
- * hoặc bắt đầu nhiệm vụ mới. Lần kết nối lại sau khi xin Kr mới KHÔNG tính vào
- * bộ đếm này. Lỗi không thuộc xác thực (kết nối thất bại, discover lỗi, sai
- * door_id...) vẫn quét lại như trước. */
+ * robot_task nhận ROBOT_EVT_AUTH_GIVEUP.
+ * KHÔNG áp dụng cho phán quyết dứt khoát của Door: DOOR_ERR_AUTH với Kr vừa xin từ server,
+ * hoặc DOOR_ERR_PERMISSION, thì dừng ngay. Lần kết nối lại sau khi xin Kr mới cũng KHÔNG
+ * tính vào bộ đếm này (xem ble_client.c). */
 #define ROBOT_AUTH_MAX_RETRIES      3U
 
 /* Gửi lệnh: chờ ACK, gửi lại cùng command_id nếu không có ACK (Door Node
@@ -72,26 +75,29 @@
  * ROBOT_DOOR_KEY_INIT cho mọi Door (chế độ thử nghiệm). */
 #define ROBOT_USE_SERVER_KR         1
 
-/* ĐỔI cho đúng mạng của bạn. Không commit SSID/mật khẩu/token thật lên Git. */
-#ifndef ROBOT_WIFI_SSID
-#define ROBOT_WIFI_SSID             "YOUR_WIFI_SSID"
-#endif
-#ifndef ROBOT_WIFI_PASSWORD
-#define ROBOT_WIFI_PASSWORD         "YOUR_WIFI_PASSWORD"
-#endif
+/* Cấu hình mạng: `idf.py menuconfig` -> "Robot Configuration". Không commit sdkconfig
+ * (chứa mật khẩu WiFi) lên Git. */
+#define ROBOT_WIFI_SSID             CONFIG_ROBOT_WIFI_SSID
+#define ROBOT_WIFI_PASSWORD         CONFIG_ROBOT_WIFI_PASSWORD
 #define ROBOT_WIFI_MAX_RETRY        5U
 #define ROBOT_WIFI_CONNECT_TIMEOUT_MS 15000U
 
-/* Dùng https:// khi triển khai thật (Kr đi trong phản hồi). http:// chỉ để thử
- * trong mạng LAN kín. */
-#ifndef ROBOT_SERVER_URL
-#define ROBOT_SERVER_URL            "https://192.168.1.10:8000"
+/* Địa chỉ API Server, KHÔNG có dấu "/" ở cuối và không có đường dẫn con. http:// chỉ để
+ * thử trong mạng LAN: request vẫn được ký bằng Ka và Kr trong response được bọc bằng Ka,
+ * nhưng triển khai thật nên dùng https://. */
+#define ROBOT_SERVER_URL            CONFIG_ROBOT_SERVER_URL
+
+/* 1: tin cậy CA tự ký trong file server_ca.pem (đặt cạnh CMakeLists.txt) thay vì bộ CA công
+ * cộng. Chỉ có tác dụng với https://. */
+#ifdef CONFIG_ROBOT_SERVER_USE_CUSTOM_CA
+#define ROBOT_SERVER_USE_CUSTOM_CA  1
+#else
+#define ROBOT_SERVER_USE_CUSTOM_CA  0
 #endif
 
-/* Token cấp cho Robot này khi đăng ký Robot trên server. */
-#ifndef ROBOT_API_TOKEN
-#define ROBOT_API_TOKEN             "PUT_ROBOT_API_TOKEN_HERE"
-#endif
+/* Đồng bộ giờ: server từ chối request lệch quá REQUEST_SKEW_SECONDS (60 giây). */
+#define ROBOT_NTP_SERVER            CONFIG_ROBOT_NTP_SERVER
+#define ROBOT_NTP_TIMEOUT_MS        15000U
 
 #define ROBOT_SERVER_TIMEOUT_MS     8000U
 #define ROBOT_SERVER_RETRIES        2U

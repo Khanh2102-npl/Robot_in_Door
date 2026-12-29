@@ -4,16 +4,22 @@
  * Theo nhiệm vụ: ble_client_connect_door(door_id) đặt Door đích, lấy Kr của Door
  * đó (xin server nếu chưa có) rồi quét và kết nối.
  *
- * Xin Kr:
- *   - Chưa có Kr của Door: xin trước khi quét (Kr mới, không xin lại nữa).
- *   - Door trả DOOR_ERR_AUTH khi đang dùng Kr đã lưu: ngắt kết nối, xin Kr mới,
- *     kết nối lại đúng một lần. Lần hai vẫn lỗi thì tính là lỗi xác thực thường.
- *   - Kr chỉ được ghi NVS sau khi xác thực thành công (kr_client_commit).
+ * Chính sách khóa Kr (mỗi nhiệm vụ, tối đa HAI lần xác thực với Door):
+ *   - Chưa có Kr của Door: xin server trước khi quét (Kr mới, không xin lại nữa).
+ *   - Có Kr đã lưu nhưng Door trả DOOR_ERR_AUTH: ngắt kết nối, xin Kr mới, kết nối lại
+ *     đúng một lần (lần 2).
+ *   - Lần 2 (Kr vừa xin) mà Door vẫn trả DOOR_ERR_AUTH: DỪNG NGAY. Kr từ server đã là mới
+ *     nhất, nên thử thêm vô ích: Kd trên Door khác Kd ACTIVE của server (chạy lại
+ *     install-kd), hoặc Door chưa có Kd.
+ *   - Door trả DOOR_ERR_PERMISSION (Robot không có trong ACL của Door): DỪNG NGAY, xin Kr
+ *     mới cũng vô ích.
+ *   - Server từ chối xin Kr (401/403/409...), không vào được WiFi, không có giờ: DỪNG NGAY
+ *     và ghi rõ lý do.
+ *   - Kr chỉ được ghi NVS sau khi Door xác nhận (kr_client_commit).
  *
- * Kết nối lại khi lỗi xác thực bị giới hạn ROBOT_AUTH_MAX_RETRIES lần. Lỗi xác
- * thực gồm: Door Node từ chối, quá ROBOT_SESSION_TIMEOUT_MS khi đang xác thực,
- * không bắt đầu được xác thực, hoặc mất kết nối giữa lúc đang xác thực. Vượt giới
- * hạn thì Robot không quét lại nữa và báo ROBOT_EVT_AUTH_GIVEUP.
+ * Lỗi "tạm thời" ở giai đoạn xác thực (quá ROBOT_SESSION_TIMEOUT_MS, mất kết nối giữa
+ * chừng, Door trả INVALID/INTERNAL) vẫn được kết nối lại tối đa ROBOT_AUTH_MAX_RETRIES
+ * lần rồi mới báo ROBOT_EVT_AUTH_GIVEUP.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -52,10 +58,11 @@ static esp_timer_handle_t session_timer;
 /* Door của nhiệm vụ hiện tại. */
 static volatile uint16_t target_door_id = TARGET_DOOR_ID;
 
-/* Đếm lỗi xác thực liên tiếp. auth_failed_in_session được đặt từ NimBLE host
- * task và esp_timer task, đọc/xóa ở sự kiện disconnect. */
+/* Đếm lỗi xác thực "tạm thời" liên tiếp. Các cờ dưới đây được đặt từ NimBLE host task
+ * và esp_timer task, đọc/xóa ở sự kiện disconnect. */
 static uint8_t       auth_fail_count;
 static volatile bool auth_failed_in_session;
+static volatile bool auth_giveup_now;      /* Door đã phán quyết dứt khoát: dừng, không thử lại */
 
 #if ROBOT_USE_SERVER_KR
 static volatile bool kr_refresh_pending;   /* đã ngắt kết nối để đi xin Kr mới */
@@ -100,15 +107,32 @@ static void session_timer_cancel(void)
     }
 }
 
-/* --------Xin Kr từ server (task riêng: Wi-Fi + TLS chặn và cần stack lớn)-------- */
+/* --------Xin Kr từ server (task riêng: Wi-Fi + HTTP chặn và cần stack lớn)-------- */
 #if ROBOT_USE_SERVER_KR
+static const char *kr_error_text(int rc)
+{
+    switch (rc) {
+    case KR_ERR_WIFI:   return "khong vao duoc WiFi (kiem tra SSID/mat khau trong menuconfig)";
+    case KR_ERR_TIME:   return "khong dong bo duoc gio (SNTP); server tu choi request lech gio";
+    case KR_ERR_NET:    return "loi mang hoac server khong tra loi (kiem tra ROBOT_SERVER_URL, tuong lua)";
+    case KR_ERR_UNAUTH: return "server tu choi chu ky: Ka sai, gio Robot lech, hoac Robot da bi thu hoi";
+    case KR_ERR_DENIED: return "Robot chua duoc cap quyen voi Door nay tren server (PUT /api/admin/robots/.../doors/...)";
+    case KR_ERR_NO_KD:  return "Door chua co Kd duoc xac nhan tren server (chay install-kd)";
+    case KR_ERR_NOID:   return "Robot chua nap danh tinh (chay provision-robot roi RESET)";
+    case KR_ERR_FORMAT: return "phan hoi cua server sai dinh dang hoac khong mo duoc goi Kr";
+    default:            return "loi khong xac dinh";
+    }
+}
+
 static void kr_task(void *arg)
 {
     uint8_t key[KR_LEN];
     const uint16_t door = target_door_id;
+    int rc;
 
     (void)arg;
-    if (kr_client_fetch(door) == KR_OK && kr_client_get_key(door, key) == 0) {
+    rc = kr_client_fetch(door);
+    if (rc == KR_OK && kr_client_get_key(door, key) == 0) {
         auth_client_set_key(key);
         kr_fresh = true;
         ESP_LOGI(TAG, "Co Kr cua Door 0x%04X (version=%lu), bat dau quet",
@@ -117,7 +141,8 @@ static void kr_task(void *arg)
             scan_start();
         }
     } else {
-        ESP_LOGE(TAG, "Khong xin duoc Kr cua Door 0x%04X, bo nhiem vu", (unsigned)door);
+        ESP_LOGE(TAG, "Khong xin duoc Kr cua Door 0x%04X, bo nhiem vu: %s",
+                 (unsigned)door, kr_error_text(rc));
         robot_state_set_auth_giveup();
     }
     mbedtls_platform_zeroize(key, sizeof(key));
@@ -165,15 +190,30 @@ static void on_auth_done(uint16_t conn, bool accepted, door_error_t error)
     int rc;
 
     if (!accepted) {
-        char why[40];
+        char why[48];
 
+        /* Robot không có trong ACL của Door: xin Kr mới cũng không thay đổi được. */
+        if (error == DOOR_ERR_PERMISSION) {
+            auth_giveup_now = true;
+            ESP_LOGE(TAG, "Door tu choi: Robot khong co trong ACL cua Door 0x%04X "
+                          "(them Robot vao ACL trong main.c cua Door)", (unsigned)target_door_id);
+            session_fail(conn, "khong co quyen (PERMISSION)");
+            return;
+        }
 #if ROBOT_USE_SERVER_KR
-        /* Kr đã lưu có thể cũ (Door xoay Kd) hoặc sai: xin Kr mới đúng một lần mỗi
-         * nhiệm vụ. Không tính vào bộ đếm lỗi xác thực. Nếu Kr vừa xin xong mà vẫn
-         * sai thì xin lại cũng vô ích. */
-        if (error == DOOR_ERR_AUTH && !kr_fresh) {
-            kr_refresh_pending = true;
-            session_fail(conn, "xac thuc sai, se xin Kr moi");
+        if (error == DOOR_ERR_AUTH) {
+            if (!kr_fresh) {
+                /* Lần 1 với Kr đã lưu: có thể Kr cũ (Door xoay Kd). Xin Kr mới và thử lần 2.
+                 * Không tính vào bộ đếm lỗi xác thực. */
+                kr_refresh_pending = true;
+                session_fail(conn, "xac thuc sai, se xin Kr moi");
+                return;
+            }
+            /* Lần 2 với Kr vừa lấy từ server mà vẫn sai: dừng. */
+            auth_giveup_now = true;
+            ESP_LOGE(TAG, "Door tu choi ca Kr moi lay tu server: Kd tren Door khac Kd ACTIVE "
+                          "cua server (chay lai install-kd) hoac Door chua co Kd");
+            session_fail(conn, "Kr moi van sai (AUTH)");
             return;
         }
 #endif
@@ -366,12 +406,13 @@ static void connect_to(const ble_addr_t *addr)
     }
 }
 
-/* Xử lý khi mất kết nối: xin Kr mới, quét lại, hoặc bỏ cuộc vì lỗi xác thực. */
+/* Xử lý khi mất kết nối: xin Kr mới, dừng hẳn, quét lại, hoặc bỏ cuộc vì lỗi xác thực. */
 static void on_session_ended(void)
 {
 #if ROBOT_USE_SERVER_KR
     const bool refresh = kr_refresh_pending;
 #endif
+    const bool giveup_now = auth_giveup_now;
     /* Phải đọc link TRƯỚC khi robot_state_reset_session() đặt lại về IDLE. */
     const bool auth_failed = auth_failed_in_session ||
                              robot_state_get_link() == ROBOT_LINK_AUTHENTICATING;
@@ -379,6 +420,7 @@ static void on_session_ended(void)
 #if ROBOT_USE_SERVER_KR
     kr_refresh_pending = false;
 #endif
+    auth_giveup_now = false;
     auth_failed_in_session = false;
     session_timer_cancel();
     auth_client_abort();
@@ -387,12 +429,20 @@ static void on_session_ended(void)
 #if ROBOT_USE_SERVER_KR
     if (refresh) {
         if (auto_rescan) {
-            ESP_LOGW(TAG, "Xin Kr moi cua Door 0x%04X roi ket noi lai", (unsigned)target_door_id);
+            ESP_LOGW(TAG, "Xin Kr moi cua Door 0x%04X roi ket noi lai (lan 2)",
+                     (unsigned)target_door_id);
             kr_task_start();
         }
         return;                 /* lần xin Kr này không tính vào lỗi xác thực */
     }
 #endif
+
+    if (giveup_now) {
+        auth_fail_count = 0U;
+        auto_rescan = false;
+        robot_state_set_auth_giveup();
+        return;
+    }
 
     if (auth_failed) {
         auth_fail_count++;
@@ -571,6 +621,7 @@ int ble_client_init(const char *device_name)
 
     auth_fail_count = 0U;
     auth_failed_in_session = false;
+    auth_giveup_now = false;
 
     ble_store_config_init();
     return 0;
@@ -605,6 +656,7 @@ int ble_client_connect_door(uint16_t door_id)
     target_door_id = door_id;
     auth_fail_count = 0U;
     auth_failed_in_session = false;
+    auth_giveup_now = false;
     auto_rescan = true;
     robot_state_clear_giveup();
 

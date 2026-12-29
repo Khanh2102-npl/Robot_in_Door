@@ -37,3 +37,39 @@ menu "Example Configuration"
             Used for internal test ONLY.
             Use this option to advertise in a specific random address.
 endmenu
+
+menu "Robot Configuration"
+
+    config ROBOT_WIFI_SSID
+        string "WiFi SSID"
+        default "myssid"
+        help
+            Mang WiFi ma Robot dung de goi API Server (chi ket noi luc xin Kr, xong la ngat).
+
+    config ROBOT_WIFI_PASSWORD
+        string "WiFi password"
+        default "mypassword"
+        help
+            De trong neu mang khong co mat khau. KHONG commit file sdkconfig len Git.
+
+    config ROBOT_SERVER_URL
+        string "API Server URL"
+        default "http://192.168.1.10:8000"
+        help
+            Dia chi API Server, khong co dau "/" o cuoi va khong co duong dan con.
+            Dung IP cua may chay server trong cung mang WiFi (lenh ipconfig tren Windows),
+            va cho phep cong 8000 qua tuong lua. http:// chi nen dung de thu trong mang LAN.
+
+    config ROBOT_SERVER_USE_CUSTOM_CA
+        bool "Tin cay CA tu ky (server_ca.pem) cho https://"
+        default n
+        help
+            Bat neu server dung chung chi tu ky. Dat file server_ca.pem (CA, dang PEM) canh
+            CMakeLists.txt cua component main. Chi co tac dung voi https://.
+
+    config ROBOT_NTP_SERVER
+        string "NTP server"
+        default "pool.ntp.org"
+        help
+            Dung de dong bo gio. Server tu choi request lech gio qua 60 giay.
+endmenu

@@ -9,9 +9,9 @@
 
 #include "esp_log.h"
 #include "mbedtls/md.h"
+#include "mbedtls/platform_util.h"
 
 #include "gatt_client.h"
-#include "robot_config.h"
 
 #define TAG "ROBOT_AUTH"
 
@@ -22,6 +22,7 @@ static bool     key_ready;
 static struct {
     bool active;
     uint16_t conn;
+    uint16_t door_id;
     auth_client_done_cb_t cb;
 } session;
 
@@ -46,9 +47,23 @@ static void finish(bool accepted, door_error_t error)
 void auth_client_init(uint16_t robot_id, const uint8_t key[DOOR_KEY_LEN])
 {
     my_robot_id = robot_id;
+    if (key != NULL) {
+        memcpy(door_key, key, DOOR_KEY_LEN);
+        key_ready = true;
+    } else {
+        mbedtls_platform_zeroize(door_key, sizeof(door_key));
+        key_ready = false;
+    }
+    memset(&session, 0, sizeof(session));
+}
+
+void auth_client_set_key(const uint8_t key[DOOR_KEY_LEN])
+{
+    if (key == NULL) {
+        return;
+    }
     memcpy(door_key, key, DOOR_KEY_LEN);
     key_ready = true;
-    memset(&session, 0, sizeof(session));
 }
 
 /* HMAC input do protocol_build_auth_input() dựng, giống hệt phía Door Node:
@@ -109,9 +124,9 @@ static void on_challenge_read(uint16_t conn_handle, int status,
         finish(false, DOOR_ERR_INVALID);
         return;
     }
-    if (challenge.door_id != TARGET_DOOR_ID) {
+    if (challenge.door_id != session.door_id) {
         ESP_LOGE(TAG, "Challenge tu door 0x%04X, mong doi 0x%04X",
-                 (unsigned)challenge.door_id, (unsigned)TARGET_DOOR_ID);
+                 (unsigned)challenge.door_id, (unsigned)session.door_id);
         finish(false, DOOR_ERR_INVALID);
         return;
     }
@@ -122,7 +137,7 @@ static void on_challenge_read(uint16_t conn_handle, int status,
         return;
     }
     protocol_build_auth_response(packet, my_robot_id, challenge.session_id, hmac);
-    memset(hmac, 0, sizeof(hmac));
+    mbedtls_platform_zeroize(hmac, sizeof(hmac));
 
     rc = gatt_client_write_auth_response(conn_handle, packet, sizeof(packet),
                                          on_auth_written, NULL);
@@ -132,16 +147,17 @@ static void on_challenge_read(uint16_t conn_handle, int status,
     }
 }
 
-int auth_client_start(uint16_t conn_handle, auth_client_done_cb_t cb)
+int auth_client_start(uint16_t conn_handle, uint16_t door_id, auth_client_done_cb_t cb)
 {
     int rc;
 
     if (!key_ready) {
-        ESP_LOGE(TAG, "Chua auth_client_init()");
+        ESP_LOGE(TAG, "Chua co khoa (auth_client_init / auth_client_set_key)");
         return -1;
     }
     session.active = true;
     session.conn = conn_handle;
+    session.door_id = door_id;
     session.cb = cb;
 
     rc = gatt_client_read_challenge(conn_handle, on_challenge_read, NULL);

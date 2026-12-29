@@ -4,13 +4,17 @@
  *
  * Vai trò trong phiên bản nguyên mẫu hiện tại:
  *   - Robot là BLE Central / GATT Client; Door Node là BLE Peripheral / GATT Server.
+ *   - Danh tính Robot (robot_id, Ka) do Provisioning Station nạp vào NVS (xem
+ *     robot_store.h, robot_provision_console.h). Console luôn chạy, nên chưa nạp danh tính
+ *     thì Robot chỉ chờ lệnh của Station (chạy provision-robot rồi RESET board).
  *   - Robot đi qua NHIỀU Door: mỗi nhiệm vụ gọi go_through_door(door_id). Mỗi Door
  *     có Kr riêng, lấy từ API Server lần đầu (hoặc khi Door trả lỗi xác thực) và
  *     lưu NVS sau khi xác thực thành công (xem kr_client.h, ble_client.c).
  *   - Các mô-đun: protocol.c (định dạng gói tin, dùng chung với Door Node),
  *     ble_client.c (scan, kết nối, điều phối phiên), gatt_client.c (khám phá và
- *     truy cập GATT), auth_client.c (xác thực HMAC), kr_client.c (xin Kr từ
- *     server), robot_state.c (trạng thái Robot).
+ *     truy cập GATT), auth_client.c (xác thực HMAC), kr_client.c + kr_crypto.c (xin Kr
+ *     từ server), robot_store.c + robot_provision_console.c (danh tính), robot_state.c
+ *     (trạng thái Robot).
  *
  * Quy tắc "giữ cửa" của Door Node (xem door_state.h bên Door):
  *   - OPEN được chấp nhận thì Robot này trở thành người giữ cửa mở.
@@ -37,7 +41,9 @@
 #include "kr_client.h"
 #include "protocol.h"
 #include "robot_config.h"
+#include "robot_provision_console.h"
 #include "robot_state.h"
+#include "robot_store.h"
 
 #define TAG                 "ROBOT"
 #define ROBOT_TASK_STACK    4096
@@ -46,9 +52,13 @@
 /* Mã lỗi DOOR_ERR_CANCELLED của Door Node (protocol.h phía Door). */
 #define ROBOT_ERR_CANCELLED 0x09U
 
-/* Khóa mặc định, chỉ dùng khi ROBOT_USE_SERVER_KR = 0 (Door ở chế độ thử nghiệm,
- * chưa có Kd). Khi dùng server, mỗi nhiệm vụ đặt lại khóa theo Kr của Door. */
+/* robot_id của Robot này: đọc từ NVS lúc khởi động (hoặc ROBOT_ID ở chế độ khóa mẫu). */
+static uint16_t g_robot_id;
+
+#if !ROBOT_USE_SERVER_KR
+/* Khóa mẫu, chỉ dùng khi ROBOT_USE_SERVER_KR = 0 (Door ở chế độ thử nghiệm, chưa có Kd). */
 static const uint8_t door_key[DOOR_KEY_LEN] = ROBOT_DOOR_KEY_INIT;
+#endif
 
 static const char *door_error_text(uint8_t error)
 {
@@ -67,7 +77,7 @@ static const char *door_error_text(uint8_t error)
 static bool run_command(uint16_t door_id, door_action_t action)
 {
     door_command_t command = {
-        .robot_id   = ROBOT_ID,
+        .robot_id   = g_robot_id,
         .door_id    = door_id,
         .sequence   = robot_state_next_sequence(),
         .command_id = robot_state_next_command_id(),
@@ -181,9 +191,8 @@ static bool go_through_door(uint16_t door_id)
             }
         }
     } else if (bits & ROBOT_EVT_AUTH_GIVEUP) {
-        ESP_LOGE(TAG, "Khong xac thuc duoc voi Door 0x%04X (khong xin duoc Kr hoac Kr van sai). "
-                      "Kiem tra ROBOT_ID/token tren server va Kd cua Door.",
-                 (unsigned)door_id);
+        ESP_LOGE(TAG, "Khong ket noi/xac thuc duoc voi Door 0x%04X. Xem cac dong loi ROBOT_KR / "
+                      "ROBOT_BLE ngay phia tren de biet nguyen nhan cu the.", (unsigned)door_id);
     } else {
         ESP_LOGE(TAG, "Het thoi gian ket noi Door 0x%04X", (unsigned)door_id);
     }
@@ -218,7 +227,7 @@ void app_main(void)
     int rc;
 
     /* Khởi tạo NVS: NimBLE lưu bonding, robot_state lưu bộ đếm command_id,
-     * kr_client lưu Kr của từng Door. */
+     * kr_client lưu Kr của từng Door, robot_store lưu danh tính Robot. */
     err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -232,7 +241,30 @@ void app_main(void)
         return;
     }
 
-    auth_client_init(ROBOT_ID, door_key);
+    rc = robot_store_init();
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Robot store initialization failed; rc=%d", rc);
+        return;
+    }
+
+    /* Console provisioning luôn chạy để Station nạp danh tính, kể cả khi chưa có danh tính. */
+    rc = robot_provision_console_start();
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Provision console start failed; rc=%d", rc);
+        return;
+    }
+
+#if ROBOT_USE_SERVER_KR
+    if (robot_store_get_identity(&g_robot_id, NULL, NULL) != RSTORE_OK) {
+        ESP_LOGW(TAG, "Robot CHUA nap danh tinh: chay 'provision_station.py provision-robot' "
+                      "roi RESET board. Console provisioning van dang chay.");
+        return;
+    }
+    auth_client_init(g_robot_id, NULL);         /* khóa Kr của từng Door do kr_client cấp */
+#else
+    g_robot_id = ROBOT_ID;
+    auth_client_init(g_robot_id, door_key);
+#endif
 
     rc = kr_client_init();
     if (rc != 0) {
@@ -255,5 +287,5 @@ void app_main(void)
     ble_client_start();
 
     ESP_LOGI(TAG, "Robot ready: Robot ID=0x%04X, auth retries=%u",
-             (unsigned)ROBOT_ID, (unsigned)ROBOT_AUTH_MAX_RETRIES);
+             (unsigned)g_robot_id, (unsigned)ROBOT_AUTH_MAX_RETRIES);
 }
