@@ -5,6 +5,7 @@ set(srcs "main.c"
          "robot_state.c"
          "robot_store.c"
          "robot_provision_console.c"
+         "robot_button.c"
          "protocol.c"
          "kr_crypto.c"
          "kr_client.c")
