@@ -26,6 +26,7 @@
 #include "auth_server.h"
 #include "door_state.h"
 #include "door_control.h"
+#include "gateway_link.h"
 #include "provision_store.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -287,10 +288,21 @@ static int handle_command(uint16_t conn_handle, struct os_mbuf *om)
 
     send_response(conn_handle, DOOR_MSG_ACK, command.command_id,
                   ack.ack_status, ack.error_code);
+
+    /* Lịch sử gửi Gateway. Chỉ đẩy vào hàng đợi, không chặn callback BLE. */
+    uint16_t log_robot = auth_get_robot_id(conn_handle);
+    if (log_robot == 0U) {
+        log_robot = command.robot_id;       /* chưa xác thực: id tự khai */
+    }
+    gateway_link_log(log_robot, command.command_id, (uint8_t)command.action,
+                     GW_PHASE_ACK, ack.ack_status, ack.error_code);
+
     if (ack.done_immediately) {
         /* Lệnh xong ngay (cửa đã ở đúng vị trí, hoặc Robot chỉ nhả quyền giữ
          * cửa): báo kết quả thành công ngay sau ACK. */
         send_result(conn_handle, command.command_id, true, DOOR_ERR_NONE);
+        gateway_link_log(log_robot, command.command_id, (uint8_t)command.action,
+                         GW_PHASE_RESULT, DOOR_RESULT_SUCCESS, DOOR_ERR_NONE);
     } else if (ack.notify_status) {
         notify_status_all();
     }
@@ -306,6 +318,11 @@ static void door_on_state_changed(void)
 static void door_on_command_done(uint16_t robot_id, uint32_t command_id,
                                  bool success, uint8_t error_code)
 {
+    /* Ghi TRƯỚC khi kiểm tra kết nối: Robot đã ngắt vẫn có lịch sử. */
+    gateway_link_log(robot_id, command_id, 0U, GW_PHASE_RESULT,
+                     success ? DOOR_RESULT_SUCCESS : DOOR_RESULT_FAILED,
+                     success ? DOOR_ERR_NONE : error_code);
+
     /* RESULT chỉ gửi cho Robot sở hữu lệnh, tìm kết nối hiện tại của Robot đó. */
     uint16_t conn = auth_find_conn(robot_id);
 

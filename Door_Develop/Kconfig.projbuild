@@ -78,3 +78,12 @@ menu "Example Configuration"
             Use this option to enable resolving peer's address.
 
 endmenu
+
+menu "Door Gateway"
+           config DOOR_GW_SSID
+               string "SSID cua Gateway"
+               default "DOOR-GW-01"
+           config DOOR_GW_PASSWORD
+               string "Mat khau"
+               default "doiMatKhauNay"
+       endmenu

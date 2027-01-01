@@ -31,6 +31,7 @@
 #include "door_control.h"
 #include "door_task.h"
 #include "ble_server.h"
+#include "gateway_link.h"
 #include "provision_store.h"
 #include "provision_kd.h"
 #include "provision_console.h"
@@ -137,6 +138,10 @@ void app_main(void)
     if (rc != 0) {
         ESP_LOGE(TAG, "Provision console start failed; rc=%d", rc);
         return;
+    }
+
+    if (gateway_link_start(DOOR_NODE_ID) != 0) {
+        ESP_LOGW(TAG, "Gateway link khong khoi dong duoc; cua van chay BLE");
     }
 
     ble_server_start();
