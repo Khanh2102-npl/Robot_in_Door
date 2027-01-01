@@ -3,6 +3,8 @@
 #include "nvs_flash.h"
 
 #include "door_server.h"
+#include "event_log.h"
+#include "uplink.h"
 #include "gw_wifi.h"
 
 void app_main(void)
@@ -15,7 +17,11 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
+    ESP_ERROR_CHECK(event_log_init());
     gw_wifi_start();
+    if (uplink_start() != 0) {
+        ESP_LOGE("GATEWAY", "Khong khoi dong duoc MQTT");
+    }
     if (door_server_start() != 0) {
         ESP_LOGE("GATEWAY", "Khong khoi dong duoc door_server");
     }

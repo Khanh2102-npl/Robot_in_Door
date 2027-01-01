@@ -16,6 +16,7 @@
 #define GW_PROTO_VER       1U
 #define GW_HDR_LEN         3U
 #define GW_MAX_PAYLOAD     256U
+#define GW_EVENT_LEN       22U
 #define GW_PING_MS         10000
 #define GW_DEAD_MS         30000
 
@@ -23,7 +24,11 @@ enum {
     GW_MSG_HELLO     = 0x01,   /* Door->GW: ver(1) door_id(2) fw_major(1) fw_minor(1) */
     GW_MSG_HELLO_ACK = 0x02,   /* GW->Door: ver(1) */
     GW_MSG_PING      = 0x03,
-    GW_MSG_PONG      = 0x04
+    GW_MSG_PONG      = 0x04,
+    /* Door->GW: boot_id(4) door_seq(4) robot_id(2) command_id(4) action(1)
+     * phase(1: 1=ACK 2=RESULT) status(1) error(1) age_ms(4), Little Endian */
+    GW_MSG_EVENT     = 0x05,
+    GW_MSG_EVENT_ACK = 0x06    /* GW->Door: door_seq(4), gửi SAU khi đã ghi flash */
 };
 
 typedef struct {

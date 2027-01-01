@@ -16,6 +16,7 @@
 #include "freertos/task.h"
 #include "lwip/sockets.h"
 
+#include "event_log.h"
 #include "gw_link.h"
 
 #define TAG          "GW_DOOR"
@@ -78,6 +79,16 @@ static bool handle_frame(door_conn_t *d, uint8_t type, const uint8_t *pl, size_t
     }
     if (type == GW_MSG_PING) {
         return send_frame(d, GW_MSG_PONG, NULL, 0);
+    }
+    if (type == GW_MSG_EVENT) {
+        if (len != GW_EVENT_LEN) {
+            return false;
+        }
+        /* Ghi lỗi thì không ACK, Door sẽ gửi lại. */
+        if (event_log_append(d->door_id, pl) != 0) {
+            return true;
+        }
+        return send_frame(d, GW_MSG_EVENT_ACK, &pl[4], 4);
     }
     return true;                /* loại chưa biết: bỏ qua */
 }

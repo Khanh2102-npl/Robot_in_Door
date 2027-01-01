@@ -86,3 +86,17 @@ menu "Example Configuration"
 
     endmenu
 endmenu
+menu "Gateway MQTT"
+    config GW_ID
+        string "Gateway ID"
+        default "GW_01"
+    config GW_MQTT_URI
+        string "Broker URI"
+        default "mqtt://192.168.4.200:1883"
+    config GW_MQTT_USER
+        string "MQTT user"
+        default "gateway"
+    config GW_MQTT_PASSWORD
+        string "MQTT password"
+        default ""
+endmenu
